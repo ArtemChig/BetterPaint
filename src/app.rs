@@ -15,6 +15,7 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE,
     VK_DOWN, VK_ESCAPE, VK_F1, VK_F10, VK_HOME, VK_LEFT, VK_MENU, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_ADD,
+    VK_DIVIDE, VK_OEM_2, SetFocus,
     VK_SUBTRACT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryPoint, HDROP};
@@ -65,11 +66,66 @@ pub struct PendingEval {
     pub id: u64,
     pub rect: WRect,
     pub started: Instant,
+    /// The question asked with "/" (None for "=").
+    pub question: Option<String>,
+    /// How the sent image maps back to the canvas (see ai::Prepared).
+    pub img_w: i32,
+    pub img_h: i32,
+    pub pad: i32,
+    pub scale: i32,
 }
 
 pub struct Toast {
     pub text: String,
     pub error: bool,
+}
+
+/// The "/" question box (a native edit control inside a drawn card).
+pub struct AskPrompt {
+    pub rect: WRect,
+    pub edit: HWND,
+    placed: Option<IRect>,
+}
+
+/// Claude's text reply to a "/" question, shown next to the selection (not on the canvas).
+pub struct AnswerCard {
+    pub anchor: WRect,
+    pub question: String,
+    pub reply: String,
+    /// How many marks Claude also drew on the canvas.
+    pub drawn: usize,
+    pub scroll: f32,
+}
+
+pub const WM_APP_ASK: u32 = WM_APP + 5;
+/// Background of the question input box.
+pub const INPUT_BG: u32 = 0x1C1D21;
+
+static EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Subclass of the question box: Enter asks, Shift+Enter adds a line, Esc cancels.
+unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+    match msg {
+        WM_KEYDOWN if wp == VK_RETURN as usize && !shift => {
+            PostMessageW(GetParent(hwnd), WM_APP_ASK, 1, 0);
+            return 0;
+        }
+        WM_KEYDOWN if wp == VK_ESCAPE as usize => {
+            PostMessageW(GetParent(hwnd), WM_APP_ASK, 0, 0);
+            return 0;
+        }
+        WM_CHAR if (wp == 13 && !shift) || wp == 27 => return 0,
+        WM_CHAR if wp == 1 => {
+            // Ctrl+A: select all
+            SendMessageW(hwnd, 0x00B1 /* EM_SETSEL */, 0, -1);
+            return 0;
+        }
+        _ => {}
+    }
+    let old = EDIT_PROC.load(std::sync::atomic::Ordering::Relaxed);
+    let proc_: WNDPROC = std::mem::transmute::<isize, WNDPROC>(old);
+    CallWindowProcW(proc_, hwnd, msg, wp, lp)
 }
 
 /// Brush outlines up to this screen radius are real Windows cursors; bigger ones are drawn by the app.
@@ -149,6 +205,8 @@ pub struct Fonts {
     pub normal: HFONT,
     pub bold: HFONT,
     pub big: HFONT,
+    /// Text in the question box and answer card.
+    pub input: HFONT,
 }
 
 pub struct App {
@@ -204,8 +262,10 @@ pub struct App {
     mods: usize,
     pub evals: Vec<PendingEval>,
     next_eval: u64,
-    /// Answers that arrived mid-stroke; written once the stroke ends.
-    queued_answers: Vec<(WRect, crate::ai::EvalOut)>,
+    /// Answers that arrived mid-stroke; applied once the stroke ends.
+    queued_answers: Vec<(PendingEval, crate::ai::Answer)>,
+    pub ask: Option<AskPrompt>,
+    pub card: Option<AnswerCard>,
     pub toast: Option<Toast>,
     /// Cached outline cursor: (radius * 4, handle).
     ring_cursor: Option<(i32, HCURSOR)>,
@@ -332,7 +392,7 @@ impl App {
             dib: null_mut(),
             orig_bmp: null_mut(),
             dib_px: null_mut(),
-            fonts: Fonts { us: 0.0, normal: null_mut(), bold: null_mut(), big: null_mut() },
+            fonts: Fonts { us: 0.0, normal: null_mut(), bold: null_mut(), big: null_mut(), input: null_mut() },
             cache: Vec::new(),
             cache_view: None,
             ox: 0.0,
@@ -376,6 +436,8 @@ impl App {
             evals: Vec::new(),
             next_eval: 0,
             queued_answers: Vec::new(),
+            ask: None,
+            card: None,
             toast: None,
             ring_cursor: None,
             settings_open: false,
@@ -467,13 +529,23 @@ impl App {
             return;
         }
         unsafe {
-            for f in [self.fonts.normal, self.fonts.bold, self.fonts.big] {
+            for f in [self.fonts.normal, self.fonts.bold, self.fonts.big, self.fonts.input] {
                 if !f.is_null() {
                     DeleteObject(f);
                 }
             }
         }
-        self.fonts = Fonts { us, normal: make_font(13.0 * us, 400), bold: make_font(13.0 * us, 600), big: make_font(17.0 * us, 600) };
+        self.fonts = Fonts {
+            us,
+            normal: make_font(13.0 * us, 400),
+            bold: make_font(13.0 * us, 600),
+            big: make_font(17.0 * us, 600),
+            input: make_font(15.0 * us, 400),
+        };
+        if let Some(a) = &mut self.ask {
+            a.placed = None;
+            unsafe { SendMessageW(a.edit, WM_SETFONT, self.fonts.input as usize, 1) };
+        }
     }
 
     pub fn wxf(&self, sx: i32) -> f64 {
@@ -619,6 +691,7 @@ impl App {
             return;
         }
         self.ensure_fonts();
+        self.place_ask();
         let screen = IRect::new(0, 0, self.w, self.h);
         let mut rects: Vec<IRect> = Vec::new();
         let mut full = false;
@@ -847,6 +920,14 @@ impl App {
                 Out::Ret(0)
             }
             crate::bg::WM_APP_BG => self.receive_bg(),
+            WM_APP_ASK => {
+                if wp == 1 {
+                    self.submit_ask();
+                } else {
+                    self.close_ask();
+                }
+                Out::Ret(0)
+            }
             WM_CAPTURECHANGED => {
                 if lp as HWND != self.hwnd {
                     self.finish_drag(false);
@@ -1016,6 +1097,28 @@ impl App {
             self.drag = Drag::Swallow;
             self.install_update();
             return;
+        }
+        if self.ask.is_some() {
+            // Clicking away from the question box cancels it.
+            if !self.ask_layout().is_some_and(|(card, _)| card.contains(x, y)) {
+                self.close_ask();
+            }
+            self.drag = Drag::Swallow;
+            return;
+        }
+        if let Some(l) = self.card_layout() {
+            if l.panel.contains(x, y) {
+                self.drag = Drag::Swallow;
+                if btn == 1 && l.close.contains(x, y) {
+                    self.card = None;
+                } else if btn == 1 && l.copy.contains(x, y) {
+                    let text = self.card.as_ref().map(|c| c.reply.clone()).unwrap_or_default();
+                    if platform::clipboard_set_text(self.hwnd, &text) {
+                        self.show_toast("Answer copied.".into(), false);
+                    }
+                }
+                return;
+            }
         }
         if self.help {
             self.help = false;
@@ -1272,14 +1375,17 @@ impl App {
             }
             _ => {}
         }
-        for (r, o) in std::mem::take(&mut self.queued_answers) {
-            self.write_answer(r, o);
+        for (pe, a) in std::mem::take(&mut self.queued_answers) {
+            self.apply_answer(pe, a);
         }
         self.apply_cursor();
         self.invalidate();
     }
 
     fn on_wheel(&mut self, delta: i32, horizontal: bool, sx: i32, sy: i32) {
+        if !horizontal && self.scroll_card(delta, sx, sy) {
+            return;
+        }
         let notches = delta as f64 / 120.0;
         if !horizontal && self.ctrl() {
             self.zoom_at(1.2f64.powf(notches), sx, sy);
@@ -1433,8 +1539,8 @@ impl App {
                 'Z' if shift => self.redo(),
                 'Z' => self.undo(),
                 'Y' => self.redo(),
-                'C' => return self.copy(false),
-                'X' => return self.copy(true),
+                'C' => return self.copy(false, shift),
+                'X' => return self.copy(true, false),
                 'V' => return self.paste(),
                 'A' => self.select_all(),
                 'S' => return Out::Defer(Deferred::Save(shift), 0),
@@ -1459,10 +1565,13 @@ impl App {
                 }
             }
             VK_OEM_PLUS => return self.evaluate_selection(),
+            VK_OEM_2 | VK_DIVIDE => return self.open_ask(),
             VK_ESCAPE => {
                 self.toast = None;
                 if self.settings_open {
                     self.settings_open = false;
+                } else if self.card.is_some() {
+                    self.card = None;
                 } else if self.help {
                     self.help = false;
                 } else if self.popup {
@@ -1631,12 +1740,16 @@ impl App {
         }
     }
 
-    fn copy(&mut self, cut: bool) -> Out {
+    /// Copy the selection. Other apps get it on the dark canvas color (what you see); with
+    /// `transparent` they get a transparent PNG instead. BetterPaint itself always pastes it
+    /// back transparent.
+    fn copy(&mut self, cut: bool, transparent: bool) -> Out {
+        let bg = if transparent { None } else { Some(BG) };
         let res = if let Some(f) = &self.floating {
-            Some(platform::clipboard_set_image(self.hwnd, f.rect.w(), f.rect.h(), &f.buf))
+            Some(platform::clipboard_set_image(self.hwnd, f.rect.w(), f.rect.h(), &f.buf, bg))
         } else if let Some(r) = self.sel {
             let buf = self.canvas.read_rect(r);
-            Some(platform::clipboard_set_image(self.hwnd, r.w(), r.h(), &buf))
+            Some(platform::clipboard_set_image(self.hwnd, r.w(), r.h(), &buf, bg))
         } else {
             None
         };
@@ -1645,6 +1758,8 @@ impl App {
             Some(Ok(())) => {
                 if cut {
                     self.delete_selection();
+                } else if transparent {
+                    self.show_toast("Copied with a transparent background.".into(), false);
                 }
                 Out::Ret(0)
             }
@@ -1678,55 +1793,252 @@ impl App {
         self.invalidate();
     }
 
-    /// "=": send the selected handwriting to Claude (via the Claude Code CLI) and write the answer.
-    fn evaluate_selection(&mut self) -> Out {
-        if self.is_drawing() {
-            return Out::Ret(0);
-        }
+    /// The selected area for AI features, or a hint toast explaining what to do.
+    fn ai_selection(&mut self, key: &str) -> Option<WRect> {
         let r = match (&self.floating, self.sel) {
             (Some(f), _) => f.rect,
             (None, Some(r)) => r,
             (None, None) => {
-                self.show_toast("Select your handwriting first (S, then drag around it), then press =".into(), false);
-                return Out::Ret(0);
+                let what = if key == "=" { "your handwriting" } else { "an area" };
+                self.show_toast(format!("Select {what} first (S, then drag around it), then press {key}"), false);
+                return None;
             }
         };
         if (r.w() as i64) * (r.h() as i64) > 40_000_000 {
-            self.show_toast("That selection is too large to send. Select just the expression.".into(), true);
-            return Out::Ret(0);
+            self.show_toast("That selection is too large to send. Select a smaller area.".into(), true);
+            return None;
         }
-        let buf = match &self.floating {
-            Some(f) => f.buf.clone(),
-            None => self.canvas.read_rect(r),
-        };
-        if buf.iter().all(|&p| p == 0) {
-            self.show_toast("The selected area is empty.".into(), false);
-            return Out::Ret(0);
-        }
-        let png = match crate::ai::prepare_png(&buf, r.w(), r.h(), BG) {
-            Ok(p) => p,
-            Err(e) => {
-                self.show_toast(e, true);
-                return Out::Ret(0);
-            }
-        };
+        Some(r)
+    }
+
+    /// Which account answers, or None after pointing the user to Settings.
+    fn ai_backend(&mut self) -> Option<crate::ai::Backend> {
         self.load_key_once();
-        let backend = if let Some(k) = &self.api_key {
-            crate::ai::Backend::ApiKey(k.clone())
+        if let Some(k) = &self.api_key {
+            Some(crate::ai::Backend::ApiKey(k.clone()))
         } else if self.use_claude_code && crate::ai::find_claude().is_some() {
-            crate::ai::Backend::ClaudeCode
+            Some(crate::ai::Backend::ClaudeCode)
         } else {
             self.show_toast("Sign in to use AI: sign in with Claude or paste an API key in Settings.".into(), false);
             self.open_settings();
-            return Out::Ret(0);
+            None
+        }
+    }
+
+    /// Send the area `r` to Claude for `question` (None = "=" evaluate).
+    fn send_to_ai(&mut self, r: WRect, question: Option<String>) {
+        let buf = match &self.floating {
+            Some(f) if f.rect == r => f.buf.clone(),
+            _ => self.canvas.read_rect(r),
+        };
+        if question.is_none() && buf.iter().all(|&p| p == 0) {
+            self.show_toast("The selected area is empty.".into(), false);
+            return;
+        }
+        let prep = match crate::ai::prepare_png(&buf, r.w(), r.h(), BG) {
+            Ok(p) => p,
+            Err(e) => {
+                self.show_toast(e, true);
+                return;
+            }
+        };
+        let Some(backend) = self.ai_backend() else { return };
+        let task = match &question {
+            Some(q) => crate::ai::Task::Ask { question: q.clone(), img_w: prep.w, img_h: prep.h, pad: prep.pad },
+            None => crate::ai::Task::Evaluate,
         };
         self.next_eval += 1;
         let id = self.next_eval;
-        self.evals.push(PendingEval { id, rect: r, started: Instant::now() });
-        crate::ai::spawn(self.win(), id, png, backend);
+        self.evals.push(PendingEval {
+            id,
+            rect: r,
+            started: Instant::now(),
+            question,
+            img_w: prep.w,
+            img_h: prep.h,
+            pad: prep.pad,
+            scale: prep.scale,
+        });
+        crate::ai::spawn(self.win(), id, prep.png, backend, task);
         unsafe { SetTimer(self.hwnd, SPIN_TIMER, 80, None) };
         self.invalidate();
+    }
+
+    /// "=": send the selected handwriting to Claude and write the answer on the canvas.
+    fn evaluate_selection(&mut self) -> Out {
+        if !self.is_drawing() {
+            if let Some(r) = self.ai_selection("=") {
+                self.send_to_ai(r, None);
+            }
+        }
         Out::Ret(0)
+    }
+
+    /// "/": open the question box for the selected area.
+    fn open_ask(&mut self) -> Out {
+        if self.is_drawing() {
+            return Out::Ret(0);
+        }
+        let Some(r) = self.ai_selection("/") else { return Out::Ret(0) };
+        self.close_ask();
+        let edit = unsafe {
+            let class = wide("EDIT");
+            let empty = wide("");
+            let style = WS_CHILD | WS_VISIBLE | 0x0004 /* ES_MULTILINE */ | 0x0040 /* ES_AUTOVSCROLL */;
+            let h = CreateWindowExW(0, class.as_ptr(), empty.as_ptr(), style, 0, 0, 10, 10, self.hwnd, null_mut(), null_mut(), std::ptr::null());
+            if h.is_null() {
+                self.show_toast("Couldn't open the question box.".into(), true);
+                return Out::Ret(0);
+            }
+            let old = SetWindowLongPtrW(h, GWLP_WNDPROC, edit_proc as *const () as isize);
+            EDIT_PROC.store(old, std::sync::atomic::Ordering::Relaxed);
+            SendMessageW(h, WM_SETFONT, self.fonts.input as usize, 0);
+            SendMessageW(h, 0x00D3 /* EM_SETMARGINS */, 3, (6 << 16) | 6);
+            h
+        };
+        self.ask = Some(AskPrompt { rect: r, edit, placed: None });
+        self.place_ask();
+        unsafe { SetFocus(edit) };
+        self.apply_cursor();
+        self.invalidate();
+        Out::Ret(0)
+    }
+
+    /// Keep the native edit box inside its drawn card (the card follows the selection).
+    pub fn place_ask(&mut self) {
+        let Some((_, e)) = self.ask_layout() else { return };
+        let r = e.to_irect();
+        let Some(ask) = &mut self.ask else { return };
+        if ask.placed != Some(r) {
+            ask.placed = Some(r);
+            unsafe { SetWindowPos(ask.edit, null_mut(), r.x0, r.y0, r.w(), r.h(), SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
+    }
+
+    pub fn close_ask(&mut self) {
+        if let Some(a) = self.ask.take() {
+            unsafe {
+                DestroyWindow(a.edit);
+                SetFocus(self.hwnd);
+            }
+            self.invalidate();
+        }
+    }
+
+    /// Enter in the question box.
+    fn submit_ask(&mut self) {
+        let Some(a) = &self.ask else { return };
+        let (edit, rect) = (a.edit, a.rect);
+        let question = unsafe {
+            let n = GetWindowTextLengthW(edit);
+            let mut buf = vec![0u16; n as usize + 1];
+            let got = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+            String::from_utf16_lossy(&buf[..got.max(0) as usize])
+        };
+        let question = question.trim().to_string();
+        if question.is_empty() {
+            return;
+        }
+        self.close_ask();
+        self.card = None;
+        self.send_to_ai(rect, Some(question));
+    }
+
+    fn apply_answer(&mut self, pe: PendingEval, a: crate::ai::Answer) {
+        match a {
+            crate::ai::Answer::Eval(o) => self.write_answer(pe.rect, o),
+            crate::ai::Answer::Ask(o) => {
+                let drawn = self.draw_items(&pe, &o.drawing);
+                if o.reply.is_empty() {
+                    let msg = if drawn > 0 { "Claude drew on the canvas. Ctrl+Z removes it." } else { "Claude had nothing to add." };
+                    self.show_toast(msg.into(), false);
+                    return;
+                }
+                self.card = Some(AnswerCard {
+                    anchor: pe.rect,
+                    question: pe.question.unwrap_or_default(),
+                    reply: o.reply,
+                    drawn,
+                    scroll: 0.0,
+                });
+                self.invalidate();
+            }
+        }
+    }
+
+    /// Put Claude's drawing on the canvas (one undo step). Returns how many marks were drawn.
+    fn draw_items(&mut self, pe: &PendingEval, items: &[crate::ai::DrawItem]) -> usize {
+        use crate::ai::DrawKind;
+        if items.is_empty() {
+            return 0;
+        }
+        let k = pe.scale.max(1) as f64;
+        let pad = pe.pad as f64;
+        let (iw, ih) = (pe.img_w.max(1) as f64, pe.img_h.max(1) as f64);
+        let (ox, oy) = (pe.rect.x0 as f64, pe.rect.y0 as f64);
+        let map = |(x, y): (f64, f64)| {
+            let x = x.clamp(-4.0 * iw, 5.0 * iw);
+            let y = y.clamp(-4.0 * ih, 5.0 * ih);
+            (ox + (x - pad) * k, oy + (y - pad) * k)
+        };
+        let mut txn = Txn::default();
+        let mut dirty = WRect::EMPTY;
+        let mut n = 0;
+        for it in items {
+            let color = it.color.unwrap_or(ANSWER) & 0xFF_FFFF;
+            if it.kind == DrawKind::Text {
+                let size = if it.size > 0.0 { it.size } else { 28.0 };
+                let px = (size * k).clamp(10.0, 400.0) as i32;
+                if let Some(img) = crate::ai::render_text(&it.text, px, color) {
+                    let (x, y) = map(it.points[0]);
+                    let (x, y) = (x.round() as i32, y.round() as i32);
+                    let dest = WRect::new(x, y, x + img.w, y + img.h);
+                    self.canvas.stamp(&mut txn, &img.px, dest);
+                    dirty = dirty.union(&dest);
+                    n += 1;
+                }
+                continue;
+            }
+            let width = if it.size > 0.0 { it.size } else { 3.0 };
+            let r = (width.clamp(1.0, 40.0) * k / 2.0).max(0.75);
+            let mut st = Stroke::new(false, 0xFF00_0000 | color);
+            let (a, b) = (map(it.points[0]), map(it.points[1]));
+            let bb = match it.kind {
+                DrawKind::Line => draw_shape(&mut st, &mut self.canvas, Tool::Line, a, b, r, false),
+                DrawKind::Arrow => draw_shape(&mut st, &mut self.canvas, Tool::Arrow, a, b, r, false),
+                DrawKind::Rect => draw_shape(&mut st, &mut self.canvas, Tool::Rect, a, b, r, false),
+                DrawKind::Ellipse => draw_shape(&mut st, &mut self.canvas, Tool::Ellipse, a, b, r, false),
+                _ => {
+                    let mut bb = WRect::EMPTY;
+                    for w in it.points.windows(2) {
+                        bb = bb.union(&st.capsule(&mut self.canvas, map(w[0]), map(w[1]), r));
+                    }
+                    bb
+                }
+            };
+            for (key, orig) in st.txn.orig {
+                txn.orig.entry(key).or_insert(orig);
+            }
+            dirty = dirty.union(&bb);
+            n += 1;
+        }
+        self.mark_world(dirty);
+        self.commit(txn);
+        n
+    }
+
+    /// Wheel over the answer card scrolls it. Returns true if handled.
+    fn scroll_card(&mut self, delta: i32, x: i32, y: i32) -> bool {
+        let Some(l) = self.card_layout() else { return false };
+        if !l.panel.contains(x, y) {
+            return false;
+        }
+        let max = (l.content_h - l.text.h).max(0.0);
+        if let Some(c) = &mut self.card {
+            c.scroll = (c.scroll - delta as f32 / 120.0 * 60.0 * l.us).clamp(0.0, max);
+        }
+        self.invalidate();
+        true
     }
 
     fn win(&self) -> crate::bg::Win {
@@ -1743,8 +2055,8 @@ impl App {
                     let Some(i) = self.evals.iter().position(|e| e.id == id) else { continue };
                     let pe = self.evals.remove(i);
                     match res {
-                        Ok(o) if self.is_drawing() => self.queued_answers.push((pe.rect, o)),
-                        Ok(o) => self.write_answer(pe.rect, o),
+                        Ok(a) if self.is_drawing() => self.queued_answers.push((pe, a)),
+                        Ok(a) => self.apply_answer(pe, a),
                         Err(e) => self.show_toast(e, true),
                     }
                 }

@@ -57,7 +57,25 @@ pub fn ms_since_process_start() -> f64 {
     }
 }
 
+/// Dark colors for the "/" question box (a native edit control). Handled outside the app
+/// borrow because the edit control asks for them while it paints, at any time.
+fn edit_colors(hdc: windows_sys::Win32::Graphics::Gdi::HDC) -> LRESULT {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
+    static BRUSH: OnceLock<usize> = OnceLock::new();
+    let rgb = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+    let brush = *BRUSH.get_or_init(|| unsafe { CreateSolidBrush(rgb(app::INPUT_BG)) as usize });
+    unsafe {
+        SetTextColor(hdc, rgb(app::TEXT));
+        SetBkColor(hdc, rgb(app::INPUT_BG));
+    }
+    brush as LRESULT
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CTLCOLOREDIT {
+        return edit_colors(wp as _);
+    }
     match with_app(|a| a.handle(msg, wp, lp)) {
         Some(Out::Ret(v)) => v,
         Some(Out::Defer(d, v)) => {
@@ -273,7 +291,7 @@ fn main() {
             0,
             cls.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             r.left,
             r.top,
             r.right - r.left,

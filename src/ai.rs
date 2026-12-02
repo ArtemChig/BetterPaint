@@ -40,6 +40,151 @@ approximation in parentheses when it helps.\n\
 
 const SCHEMA: &str = r#"{"type":"object","properties":{"expression":{"type":"string"},"result":{"type":"string"},"note":{"type":"string"}},"required":["expression","result","note"],"additionalProperties":false}"#;
 
+const ASK_SYSTEM_PROMPT: &str = "You are a math and physics tutor inside BetterPaint, a drawing app for solving problems. \
+The user selected an area of their canvas (the image: light handwriting and sketches on a dark background, sometimes \
+pasted screenshots) and asked a question about it.\n\
+Answer through two separate channels:\n\
+1. `reply`: your text answer. It is shown in a panel next to the selection, NOT on the drawing. Plain text with Unicode \
+math symbols (\u{d7} \u{f7} \u{b2} \u{221a} \u{3c0} \u{2264} \u{2192}); no Markdown, no LaTeX. Lead with the answer and keep it short: \
+a few sentences or short numbered steps.\n\
+2. `drawing`: marks to add ON the canvas. Use it only when the user wants something to appear on the drawing (for example \
+\u{201c}write the answer\u{201d}, \u{201c}solve it here\u{201d}, \u{201c}label\u{201d}, \u{201c}draw\u{201d}, \u{201c}sketch\u{201d}, \u{201c}graph\u{201d}, \u{201c}mark\u{201d}, \u{201c}circle the mistake\u{201d}, \u{201c}show where\u{201d}), \
+or when the request is clearly about changing the drawing. For questions that only want an explanation or a check \
+(\u{201c}why\u{201d}, \u{201c}what is\u{201d}, \u{201c}is this right?\u{201d}, \u{201c}explain\u{201d}, \u{201c}how do I\u{201d}), return an empty `drawing` array.\n\
+Drawing coordinates are pixels of the image: origin at the top-left, x to the right, y down. The user message gives the \
+image size and its margin. Put new marks in empty space (beside or below the content), never over existing writing \
+unless asked to mark it, and leave a gap of at least 25 px from existing strokes. To write an answer after a line of \
+writing, start it at or past the image's right edge (coordinates outside the image are fine; the canvas there is empty).\n\
+Item kinds: `text` (points: [[x, y]] = top-left corner; text; size = letter height in px, match the handwriting, usually \
+20 to 60); `line` and `arrow` (points: start and end; size = stroke width, 2 to 6); `rect` and `ellipse` (points: two \
+opposite corners of the bounding box); `path` (points: a polyline, e.g. a plotted curve, at least 2 points). `color` is \
+\"#RRGGBB\"; light colors read well on the dark background (use \"#4ADE80\" green by default). Unused fields: text \"\" or size 0.";
+
+const ASK_SCHEMA: &str = r##"{"type":"object","properties":{"reply":{"type":"string"},"drawing":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["text","line","arrow","rect","ellipse","path"]},"points":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"text":{"type":"string"},"color":{"type":"string"},"size":{"type":"number"}},"required":["kind","points","text","color","size"],"additionalProperties":false}}},"required":["reply","drawing"],"additionalProperties":false}"##;
+
+/// What Claude is asked to do with the selected image.
+#[derive(Clone, Debug)]
+pub enum Task {
+    /// `=`: read the handwritten math and evaluate it.
+    Evaluate,
+    /// `/`: answer a question about the selection, optionally drawing on the canvas.
+    Ask { question: String, img_w: i32, img_h: i32, pad: i32 },
+}
+
+impl Task {
+    fn system(&self) -> &'static str {
+        match self {
+            Task::Evaluate => SYSTEM_PROMPT,
+            Task::Ask { .. } => ASK_SYSTEM_PROMPT,
+        }
+    }
+    fn schema(&self) -> &'static str {
+        match self {
+            Task::Evaluate => SCHEMA,
+            Task::Ask { .. } => ASK_SCHEMA,
+        }
+    }
+    fn user_text(&self) -> String {
+        match self {
+            Task::Evaluate => "Read the handwritten math in this image and evaluate it.".into(),
+            Task::Ask { question, img_w, img_h, pad } => format!(
+                "Question: {question}\n\nImage size: {img_w}\u{d7}{img_h} px. The selected area is everything inside a {pad} px margin."
+            ),
+        }
+    }
+    /// Turn Claude's structured output into an answer.
+    pub fn parse(&self, v: &serde_json::Value) -> Result<Answer, String> {
+        let bad = || "Claude's answer wasn't in the expected format.".to_string();
+        match self {
+            Task::Evaluate => from_value(v).map(Answer::Eval).ok_or_else(bad),
+            Task::Ask { .. } => ask_from_value(v).map(Answer::Ask).ok_or_else(bad),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DrawKind {
+    Text,
+    Line,
+    Arrow,
+    Rect,
+    Ellipse,
+    Path,
+}
+
+/// One mark Claude wants on the canvas, in image pixel coordinates.
+#[derive(Clone, Debug)]
+pub struct DrawItem {
+    pub kind: DrawKind,
+    pub points: Vec<(f64, f64)>,
+    pub text: String,
+    pub color: Option<u32>,
+    pub size: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AskOut {
+    pub reply: String,
+    pub drawing: Vec<DrawItem>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Answer {
+    Eval(EvalOut),
+    Ask(AskOut),
+}
+
+fn parse_color(s: &str) -> Option<u32> {
+    let h = s.trim().trim_start_matches('#');
+    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten()
+}
+
+fn ask_from_value(v: &serde_json::Value) -> Option<AskOut> {
+    let reply = v.get("reply")?.as_str()?.trim().to_string();
+    let mut drawing = Vec::new();
+    for it in v.get("drawing").and_then(|d| d.as_array()).map(|a| a.as_slice()).unwrap_or(&[]).iter().take(300) {
+        let kind = match it.get("kind").and_then(|k| k.as_str()).unwrap_or("") {
+            "text" => DrawKind::Text,
+            "line" => DrawKind::Line,
+            "arrow" => DrawKind::Arrow,
+            "rect" => DrawKind::Rect,
+            "ellipse" => DrawKind::Ellipse,
+            "path" => DrawKind::Path,
+            _ => continue,
+        };
+        let points: Vec<(f64, f64)> = it
+            .get("points")
+            .and_then(|p| p.as_array())
+            .map(|ps| {
+                ps.iter()
+                    .take(4000)
+                    .filter_map(|p| {
+                        let a = p.as_array()?;
+                        let (x, y) = (a.first()?.as_f64()?, a.get(1)?.as_f64()?);
+                        (x.is_finite() && y.is_finite()).then_some((x, y))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let need = match kind {
+            DrawKind::Text => 1,
+            _ => 2,
+        };
+        let text = it.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+        if points.len() < need || (kind == DrawKind::Text && text.is_empty()) {
+            continue;
+        }
+        drawing.push(DrawItem {
+            kind,
+            points,
+            text,
+            color: it.get("color").and_then(|c| c.as_str()).and_then(parse_color),
+            size: it.get("size").and_then(|s| s.as_f64()).filter(|s| s.is_finite()).unwrap_or(0.0),
+        });
+    }
+    Some(AskOut { reply, drawing })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalOut {
     pub expression: String,
@@ -64,14 +209,14 @@ pub struct ClaudeStatus {
     pub email: String,
 }
 
-/// Evaluate on a background thread; the window receives `bg::Event::Eval`.
-pub fn spawn(win: crate::bg::Win, id: u64, png: Vec<u8>, backend: Backend) {
+/// Run a task on a background thread; the window receives `bg::Event::Eval`.
+pub fn spawn(win: crate::bg::Win, id: u64, png: Vec<u8>, backend: Backend, task: Task) {
     crate::bg::spawn(win, move || {
         let res = match backend {
-            Backend::ApiKey(k) => evaluate_api(&png, &k),
-            Backend::ClaudeCode => evaluate(&png),
+            Backend::ApiKey(k) => run_api(&png, &k, &task),
+            Backend::ClaudeCode => run_cli(&png, &task),
         };
-        crate::bg::Event::Eval(id, res)
+        crate::bg::Event::Eval(id, res.and_then(|v| task.parse(&v)))
     });
 }
 
@@ -159,19 +304,19 @@ pub fn validate_api_key(key: &str) -> Result<(), String> {
     }
 }
 
-fn evaluate_api(png: &[u8], key: &str) -> Result<EvalOut, String> {
-    let schema: serde_json::Value = serde_json::from_str(SCHEMA).map_err(|e| e.to_string())?;
+fn run_api(png: &[u8], key: &str, task: &Task) -> Result<serde_json::Value, String> {
+    let schema: serde_json::Value = serde_json::from_str(task.schema()).map_err(|e| e.to_string())?;
     let body = serde_json::json!({
         "model": MODEL,
         "max_tokens": 16000,
         "fallbacks": "default",
-        "system": SYSTEM_PROMPT,
+        "system": task.system(),
         "output_config": {"effort": "medium", "format": {"type": "json_schema", "schema": schema}},
         "messages": [{
             "role": "user",
             "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64(png)}},
-                {"type": "text", "text": "Read the handwritten math in this image and evaluate it."}
+                {"type": "text", "text": task.user_text()}
             ]
         }]
     });
@@ -193,10 +338,14 @@ fn evaluate_api(png: &[u8], key: &str) -> Result<EvalOut, String> {
     parse_api_response(&r.body)
 }
 
-pub fn parse_api_response(body: &[u8]) -> Result<EvalOut, String> {
+/// The structured-output object from a Messages API response.
+pub fn parse_api_response(body: &[u8]) -> Result<serde_json::Value, String> {
     let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| "Unexpected reply from the Claude API.".to_string())?;
     if v.get("stop_reason").and_then(|s| s.as_str()) == Some("refusal") {
-        return Err("Claude declined to evaluate this selection.".into());
+        return Err("Claude declined to answer about this selection.".into());
+    }
+    if v.get("stop_reason").and_then(|s| s.as_str()) == Some("max_tokens") {
+        return Err("Claude's answer was too long and got cut off. Try a narrower question.".into());
     }
     let text: String = v
         .get("content")
@@ -209,8 +358,10 @@ pub fn parse_api_response(body: &[u8]) -> Result<EvalOut, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let json = serde_json::from_str::<serde_json::Value>(text.trim()).map_err(|_| "Claude's answer wasn't in the expected format.".to_string())?;
-    from_value(&json).ok_or_else(|| "Claude's answer wasn't in the expected format.".into())
+    serde_json::from_str::<serde_json::Value>(text.trim())
+        .ok()
+        .filter(|j| j.is_object())
+        .ok_or_else(|| "Claude's answer wasn't in the expected format.".into())
 }
 
 // ---------------------------------------------------------------- Claude Code (subscription)
@@ -277,8 +428,18 @@ pub fn base64(data: &[u8]) -> String {
     s
 }
 
+/// The selection as sent to Claude, and how its pixels map back to the canvas:
+/// canvas = selection origin + (image px - pad) * scale.
+pub struct Prepared {
+    pub png: Vec<u8>,
+    pub w: i32,
+    pub h: i32,
+    pub pad: i32,
+    pub scale: i32,
+}
+
 /// Flatten the selection onto the canvas background, pad it, cap its size, and encode as PNG.
-pub fn prepare_png(px: &[u32], w: i32, h: i32, bg: u32) -> Result<Vec<u8>, String> {
+pub fn prepare_png(px: &[u32], w: i32, h: i32, bg: u32) -> Result<Prepared, String> {
     const MAX: i32 = 1600;
     let k = ((w.max(h) + MAX - 1) / MAX).max(1);
     let (sw, sh) = ((w + k - 1) / k, (h + k - 1) / k);
@@ -303,10 +464,10 @@ pub fn prepare_png(px: &[u32], w: i32, h: i32, bg: u32) -> Result<Vec<u8>, Strin
             out[((y + pad) * ow + x + pad) as usize] = ((a / n) << 24) | ((r / n) << 16) | ((g / n) << 8) | (b / n);
         }
     }
-    platform::encode_png(ow, oh, &out, true)
+    Ok(Prepared { png: platform::encode_png(ow, oh, &out, true)?, w: ow, h: oh, pad, scale: k })
 }
 
-fn evaluate(png: &[u8]) -> Result<EvalOut, String> {
+fn run_cli(png: &[u8], task: &Task) -> Result<serde_json::Value, String> {
     let exe = find_claude().ok_or(
         "Claude Code isn't installed (claude.exe not found). Install it from claude.com/code and sign in, then try again.",
     )?;
@@ -316,7 +477,7 @@ fn evaluate(png: &[u8]) -> Result<EvalOut, String> {
             "role": "user",
             "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64(png)}},
-                {"type": "text", "text": "Read the handwritten math in this image and evaluate it."}
+                {"type": "text", "text": task.user_text()}
             ]
         }
     });
@@ -335,9 +496,9 @@ fn evaluate(png: &[u8]) -> Result<EvalOut, String> {
             "--model",
             MODEL,
             "--system-prompt",
-            SYSTEM_PROMPT,
+            task.system(),
             "--json-schema",
-            SCHEMA,
+            task.schema(),
         ])
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -393,9 +554,10 @@ fn from_value(v: &serde_json::Value) -> Option<EvalOut> {
     Some(EvalOut { expression: s("expression"), result: s("result"), note: s("note") })
 }
 
-/// Parse `claude -p --output-format stream-json` output.
-pub fn parse_output(out: &str) -> Result<EvalOut, String> {
-    let mut found: Option<EvalOut> = None;
+/// The structured-output object from `claude -p --output-format stream-json` output.
+pub fn parse_output(out: &str) -> Result<serde_json::Value, String> {
+    let obj = |v: Option<&serde_json::Value>| v.filter(|x| x.is_object()).cloned();
+    let mut found: Option<serde_json::Value> = None;
     let mut error: Option<String> = None;
     for line in out.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
@@ -406,7 +568,7 @@ pub fn parse_output(out: &str) -> Result<EvalOut, String> {
                         if c.get("type").and_then(|t| t.as_str()) == Some("tool_use")
                             && c.get("name").and_then(|t| t.as_str()) == Some("StructuredOutput")
                         {
-                            if let Some(o) = c.get("input").and_then(from_value) {
+                            if let Some(o) = obj(c.get("input")) {
                                 found = Some(o);
                             }
                         }
@@ -414,7 +576,7 @@ pub fn parse_output(out: &str) -> Result<EvalOut, String> {
                 }
             }
             Some("result") => {
-                if let Some(o) = v.get("structured_output").and_then(from_value) {
+                if let Some(o) = obj(v.get("structured_output")) {
                     found = Some(o);
                 }
                 let is_err = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false)
@@ -551,10 +713,38 @@ mod tests {
 {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"StructuredOutput","input":{"expression":"23 × 17 + 4","result":"395","note":""}}]}}
 {"type":"user","message":{"role":"user","content":[{"tool_use_id":"t1","type":"tool_result","content":"ok"}]}}
 {"type":"result","subtype":"success","is_error":false,"result":""}"#;
-        let o = parse_output(out).unwrap();
+        let v = parse_output(out).unwrap();
+        let Answer::Eval(o) = Task::Evaluate.parse(&v).unwrap() else { panic!("expected eval") };
         assert_eq!(o.expression, "23 × 17 + 4");
         assert_eq!(o.result, "395");
         assert_eq!(answer_text(&o), "= 395");
+    }
+
+    #[test]
+    fn ask_keeps_reply_and_drawing_separate() {
+        let task = Task::Ask { question: "label the forces".into(), img_w: 400, img_h: 200, pad: 24 };
+        let v: serde_json::Value = serde_json::from_str(
+            r##"{"reply":"Friction opposes the motion.","drawing":[
+                {"kind":"arrow","points":[[100,100],[200,100]],"text":"","color":"#FF5C5C","size":3},
+                {"kind":"text","points":[[210,90]],"text":"F","color":"","size":30},
+                {"kind":"text","points":[[0,0]],"text":"","color":"","size":30},
+                {"kind":"line","points":[[1,2]],"text":"","color":"","size":2},
+                {"kind":"banana","points":[[1,2],[3,4]],"text":"","color":"","size":2}
+            ]}"##,
+        )
+        .unwrap();
+        let Answer::Ask(a) = task.parse(&v).unwrap() else { panic!("expected ask") };
+        assert_eq!(a.reply, "Friction opposes the motion.");
+        assert_eq!(a.drawing.len(), 2, "invalid items are dropped");
+        assert_eq!(a.drawing[0].kind, DrawKind::Arrow);
+        assert_eq!(a.drawing[0].color, Some(0xFF5C5C));
+        assert_eq!(a.drawing[1].color, None);
+        // A plain question: text only, nothing drawn.
+        let q: serde_json::Value = serde_json::from_str(r#"{"reply":"Yes, that's correct.","drawing":[]}"#).unwrap();
+        let Answer::Ask(a) = task.parse(&q).unwrap() else { panic!() };
+        assert!(a.drawing.is_empty());
+        assert!(Task::Evaluate.parse(&q).is_err());
+        assert!(task.user_text().contains("400\u{d7}200"));
     }
 
     #[test]
@@ -568,12 +758,29 @@ mod tests {
     #[test]
     fn parses_api_response() {
         let ok = br#"{"content":[{"type":"thinking","thinking":""},{"type":"text","text":"{\"expression\":\"2 + 2\",\"result\":\"4\",\"note\":\"\"}"}],"stop_reason":"end_turn"}"#;
-        assert_eq!(parse_api_response(ok).unwrap().result, "4");
+        assert_eq!(parse_api_response(ok).unwrap()["result"], "4");
         let refused = br#"{"content":[],"stop_reason":"refusal"}"#;
         assert!(parse_api_response(refused).unwrap_err().contains("declined"));
         assert!(parse_api_response(b"not json").is_err());
         assert_eq!(mask_key("sk-ant-api03-abcdefghijklmnop-WXYZ"), "sk-ant-\u{2026}WXYZ");
         assert!(validate_api_key("hello").is_err());
+    }
+
+    /// Live check of the "/" pipeline through Claude Code (uses a little Claude usage).
+    /// Run: set BP_LIVE_IMAGE=<png>; cargo test --bin BetterPaint live_ask -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_ask_via_claude_code() {
+        let path = std::env::var("BP_LIVE_IMAGE").expect("set BP_LIVE_IMAGE");
+        let img = crate::platform::load_image_file(std::path::Path::new(&path)).unwrap();
+        let prep = prepare_png(&img.px, img.w, img.h, 0x1B1C1F).unwrap();
+        for q in ["solve for x and write the answer next to it", "why do we subtract 3 from both sides first?"] {
+            let task = Task::Ask { question: q.into(), img_w: prep.w, img_h: prep.h, pad: prep.pad };
+            let t = Instant::now();
+            let v = run_cli(&prep.png, &task).unwrap();
+            let Answer::Ask(a) = task.parse(&v).unwrap() else { panic!() };
+            println!("\nQ: {q}  ({:.1}s)\nreply: {}\ndrawing: {:?}", t.elapsed().as_secs_f32(), a.reply, a.drawing);
+        }
     }
 
     #[test]

@@ -160,6 +160,18 @@ pub fn clipboard_get_image(hwnd: HWND) -> Option<Result<Image, String>> {
         if !open_clipboard(hwnd) {
             return Some(Err("The clipboard is busy. Try again.".into()));
         }
+        // BetterPaint's own format first: keeps transparency between BetterPaint windows.
+        let own_fmt = RegisterClipboardFormatW(wide(OWN_FORMAT).as_ptr());
+        if own_fmt != 0 && IsClipboardFormatAvailable(own_fmt) != 0 {
+            let own = clip_bytes(own_fmt);
+            CloseClipboard();
+            if let Some(img) = own.and_then(|b| decode_own(&b)) {
+                return Some(Ok(img));
+            }
+            if !open_clipboard(hwnd) {
+                return Some(Err("The clipboard is busy. Try again.".into()));
+            }
+        }
         let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
         let mut png = None;
         let mut dib = None;
@@ -361,26 +373,84 @@ pub fn open_url(url: &str) {
     }
 }
 
-pub fn clipboard_set_image(hwnd: HWND, w: i32, h: i32, px: &[u32]) -> Result<(), String> {
+/// Private clipboard format: the exact premultiplied pixels, so BetterPaint-to-BetterPaint
+/// paste keeps transparency even when other apps get a flattened image.
+const OWN_FORMAT: &str = "BetterPaint.Image.v1";
+
+fn encode_own(w: i32, h: i32, px: &[u32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(8 + px.len() * 4);
+    v.extend_from_slice(&(w as u32).to_le_bytes());
+    v.extend_from_slice(&(h as u32).to_le_bytes());
+    for p in px {
+        v.extend_from_slice(&p.to_le_bytes());
+    }
+    v
+}
+
+fn decode_own(b: &[u8]) -> Option<Image> {
+    let w = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) as usize;
+    let n = w.checked_mul(h)?;
+    if w == 0 || h == 0 || n > 400_000_000 {
+        return None;
+    }
+    let data = b.get(8..8 + n * 4)?;
+    let px = data.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    Some(Image { w: w as i32, h: h as i32, px })
+}
+
+/// What other apps receive on copy: the pixels composited onto `background` (opaque), or as-is.
+fn flatten(px: &[u32], background: Option<u32>) -> Vec<u32> {
+    match background {
+        Some(bg) => px.iter().map(|&p| crate::canvas::over(p, bg | 0xFF00_0000)).collect(),
+        None => px.to_vec(),
+    }
+}
+
+/// Copy an image. With `background`, other apps get it flattened onto that color (what you see
+/// on the canvas) instead of transparent, which most apps would show on white.
+pub fn clipboard_set_image(hwnd: HWND, w: i32, h: i32, px: &[u32], background: Option<u32>) -> Result<(), String> {
     if w <= 0 || h <= 0 {
         return Ok(());
     }
-    let png = encode_png(w, h, px, true)?;
-    let dib = build_dibv5(w, h, &to_rgba(px));
+    let shown = flatten(px, background);
+    let png = encode_png(w, h, &shown, true)?;
+    let dib = build_dibv5(w, h, &to_rgba(&shown));
+    let own = encode_own(w, h, px);
     unsafe {
         if !open_clipboard(hwnd) {
             return Err("The clipboard is busy. Try again.".into());
         }
         EmptyClipboard();
         let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let own_fmt = RegisterClipboardFormatW(wide(OWN_FORMAT).as_ptr());
         let ok1 = png_fmt != 0 && set_clip(png_fmt, &png);
         let ok2 = set_clip(CF_DIBV5, &dib);
+        if own_fmt != 0 {
+            set_clip(own_fmt, &own);
+        }
         CloseClipboard();
         if ok1 || ok2 {
             Ok(())
         } else {
             Err("Could not copy to the clipboard.".into())
         }
+    }
+}
+
+/// Put plain text on the clipboard.
+pub fn clipboard_set_text(hwnd: HWND, text: &str) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let mut bytes: Vec<u8> = text.replace('\n', "\r\n").encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    bytes.extend_from_slice(&[0, 0]);
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return false;
+        }
+        EmptyClipboard();
+        let ok = set_clip(CF_UNICODETEXT, &bytes);
+        CloseClipboard();
+        ok
     }
 }
 
@@ -654,4 +724,34 @@ pub fn ring_cursor(r: f32) -> windows_sys::Win32::UI::WindowsAndMessaging::HCURS
 
 pub fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_for_other_apps_uses_the_canvas_background() {
+        let bg = 0x1B1C1F;
+        // transparent, white stroke, half-transparent white edge
+        let px = [0u32, 0xFFFF_FFFF, crate::canvas::mul8(0xFFFF_FFFF, 128)];
+        let shown = flatten(&px, Some(bg));
+        assert_eq!(shown[0], 0xFF1B_1C1F, "empty canvas becomes the dark background, not white or transparent");
+        assert_eq!(shown[1], 0xFFFF_FFFF);
+        assert_eq!(shown[2] >> 24, 255, "everything is opaque");
+        let rgba = to_rgba(&shown);
+        assert_eq!(&rgba[0..4], &[0x1B, 0x1C, 0x1F, 255]);
+        // Ctrl+Shift+C keeps transparency
+        assert_eq!(flatten(&px, None)[0], 0);
+    }
+
+    #[test]
+    fn betterpaint_to_betterpaint_paste_stays_transparent() {
+        let px = vec![0u32, 0xFFFF_FFFF, 0x8040_2010, 0];
+        let img = decode_own(&encode_own(2, 2, &px)).unwrap();
+        assert_eq!((img.w, img.h), (2, 2));
+        assert_eq!(img.px, px);
+        assert!(decode_own(&[1, 2, 3]).is_none());
+        assert!(decode_own(&encode_own(5, 5, &px)).is_none(), "truncated data is rejected");
+    }
 }

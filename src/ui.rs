@@ -4,8 +4,8 @@ use std::hash::{Hash, Hasher};
 
 use windows_sys::Win32::Foundation::SIZE;
 use windows_sys::Win32::Graphics::Gdi::{
-    GdiFlush, GetTextExtentPoint32W, IntersectClipRect, RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, TextOutW, HFONT,
-    TRANSPARENT,
+    DrawTextW, GdiFlush, GetTextExtentPoint32W, IntersectClipRect, RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, TextOutW,
+    DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, HFONT, TRANSPARENT,
 };
 
 use crate::app::*;
@@ -53,6 +53,19 @@ pub enum UpdateState {
     Failed(String),
 }
 
+/// Where the parts of the answer card are on screen.
+pub struct CardLayout {
+    pub us: f32,
+    pub panel: FRect,
+    /// Visible area of the (scrollable) reply text.
+    pub text: FRect,
+    pub content_h: f32,
+    pub close: FRect,
+    pub copy: FRect,
+    pub question: String,
+    pub footer: String,
+}
+
 pub struct Layout {
     pub us: f32,
     pub panel: FRect,
@@ -73,8 +86,13 @@ fn colorref(c: u32) -> u32 {
 
 const EVAL_TEXT: &str = "Asking Claude\u{2026}";
 
-const HELP: [(&str, &str); 19] = [
+const ASK_LABEL: &str = "Ask Claude about this selection";
+const ASK_HINT: &str = "Enter to ask  \u{b7}  Shift+Enter for a new line  \u{b7}  Esc to cancel";
+
+const HELP: [(&str, &str); 21] = [
     ("=", "With an area selected: Claude reads the handwriting and writes the answer"),
+    ("/", "With an area selected: ask Claude a question (it draws only if you ask it to)"),
+    ("Ctrl+Shift+C", "Copy the selection with a transparent background"),
     ("Ctrl+,", "Settings: sign in to AI, preferences, updates"),
     ("B", "Brush"),
     ("E", "Eraser   \u{b7}   right-drag erases with any drawing tool"),
@@ -168,10 +186,158 @@ impl App {
         lay.items.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i)
     }
 
+    /// The "/" question card and the edit box inside it.
+    pub fn ask_layout(&self) -> Option<(FRect, FRect)> {
+        let a = self.ask.as_ref()?;
+        let lay = self.layout();
+        let us = lay.us;
+        let w = (460.0 * us).min(self.w as f32 - 16.0).round();
+        let edit_h = (3.0 * 20.0 * us + 12.0 * us).round();
+        let h = (14.0 + 20.0 + 8.0 + 8.0 + 18.0 + 14.0) * us + edit_h;
+        let s = self.sel_screen(a.rect);
+        let top_min = lay.panel.y + lay.panel.h + 8.0;
+        let x = (s.x0 as f32).clamp(8.0, (self.w as f32 - w - 8.0).max(8.0)).round();
+        let mut y = s.y1 as f32 + 10.0 * us;
+        if y + h > self.h as f32 - 8.0 {
+            y = s.y0 as f32 - 10.0 * us - h;
+        }
+        let y = y.clamp(top_min, (self.h as f32 - h - 8.0).max(top_min)).round();
+        let card = FRect::new(x, y, w, h.round());
+        let input = FRect::new(x + 14.0 * us, y + 42.0 * us, w - 28.0 * us, edit_h);
+        Some((card, input.inflate(-5.0 * us)))
+    }
+
+    /// Height of `s` word-wrapped to `width` px.
+    pub fn text_wrap_height(&self, s: &str, width: i32, font: HFONT) -> i32 {
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: width.max(10), bottom: 0 };
+        unsafe {
+            SelectObject(self.memdc, font);
+            DrawTextW(self.memdc, w.as_ptr(), w.len() as i32, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+        }
+        r.bottom - r.top
+    }
+
+    /// Draw `s` word-wrapped inside `area`, scrolled up by `scroll` px.
+    pub fn text_wrapped(&self, clip: IRect, area: FRect, scroll: f32, s: &str, color: u32, font: HFONT) {
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let c = area.to_irect().intersect(&clip);
+        if c.is_empty() {
+            return;
+        }
+        unsafe {
+            let dc = self.memdc;
+            SaveDC(dc);
+            IntersectClipRect(dc, c.x0, c.y0, c.x1, c.y1);
+            SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, colorref(color));
+            let top = (area.y - scroll) as i32;
+            let mut r = windows_sys::Win32::Foundation::RECT {
+                left: area.x as i32,
+                top,
+                right: (area.x + area.w) as i32,
+                bottom: top + 1_000_000,
+            };
+            DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut r, DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+            RestoreDC(dc, -1);
+            GdiFlush();
+        }
+    }
+
+    /// The answer card for a "/" question, next to its selection.
+    pub fn card_layout(&self) -> Option<CardLayout> {
+        let c = self.card.as_ref()?;
+        let lay = self.layout();
+        let us = lay.us;
+        let w = (420.0 * us).min(self.w as f32 - 16.0).round();
+        let pad = (16.0 * us).round();
+        let tw = w - 2.0 * pad;
+        let content_h = self.text_wrap_height(&c.reply, tw as i32, self.fonts.input) as f32;
+        let header_h = (62.0 * us).round();
+        let footer_h = if c.drawn > 0 { (28.0 * us).round() } else { 0.0 };
+        let max_text = (self.h as f32 * 0.55).max(80.0 * us);
+        let text_h = content_h.min(max_text).max(20.0 * us);
+        let h = header_h + text_h + footer_h + pad;
+        let s = self.sel_screen(c.anchor);
+        let gap = 14.0 * us;
+        let top_min = lay.panel.y + lay.panel.h + 8.0;
+        let mut x = s.x1 as f32 + gap;
+        if x + w > self.w as f32 - 8.0 {
+            x = s.x0 as f32 - gap - w;
+        }
+        if x < 8.0 {
+            x = self.w as f32 - w - 8.0;
+        }
+        let x = x.clamp(8.0, (self.w as f32 - w - 8.0).max(8.0)).round();
+        let y = (s.y0 as f32).clamp(top_min, (self.h as f32 - h - 8.0).max(top_min)).round();
+        let panel = FRect::new(x, y, w, h);
+        let close = FRect::new((x + w - 12.0 * us - 28.0 * us).round(), (y + 10.0 * us).round(), (28.0 * us).round(), (26.0 * us).round());
+        let copy_w = (self.text_size("Copy", self.fonts.normal).0 as f32 + 22.0 * us).round();
+        let copy = FRect::new(close.x - 6.0 * us - copy_w, close.y, copy_w, close.h);
+        let question = self.fit_text(&format!("You asked: {}", c.question.replace(['\r', '\n'], " ")), tw, self.fonts.normal);
+        let footer = if c.drawn > 0 {
+            format!("Also drew {} mark{} on the canvas \u{b7} Ctrl+Z removes {}", c.drawn, if c.drawn == 1 { "" } else { "s" }, if c.drawn == 1 { "it" } else { "them" })
+        } else {
+            String::new()
+        };
+        Some(CardLayout { us, panel, text: FRect::new(x + pad, y + header_h, tw, text_h), content_h, close, copy, question, footer })
+    }
+
+    fn draw_ask(&self, p: &mut Painter, us: f32, clip: IRect) {
+        let Some((card, edit)) = self.ask_layout() else { return };
+        if card.inflate(16.0 * us).to_irect().intersect(&clip).is_empty() {
+            return;
+        }
+        p.shadow(card, 10.0 * us, 14.0 * us, 0.45);
+        p.rrect(card, 10.0 * us, PANEL, 1.0);
+        p.rrect_stroke(card.inflate(-0.5), 10.0 * us, 1.0, BORDER, 0.9);
+        self.text(clip, (card.x + 14.0 * us) as i32, (card.y + 14.0 * us) as i32, ASK_LABEL, TEXT, self.fonts.bold);
+        let input = edit.inflate(5.0 * us);
+        p.rrect(input, 7.0 * us, crate::app::INPUT_BG, 1.0);
+        p.rrect_stroke(input.inflate(-0.5), 7.0 * us, 1.5 * us, ACCENT, 0.9);
+        self.text(clip, (card.x + 14.0 * us) as i32, (input.y + input.h + 8.0 * us) as i32, ASK_HINT, TEXT_DIM, self.fonts.normal);
+    }
+
+    fn draw_card(&self, p: &mut Painter, clip: IRect) {
+        let Some(l) = self.card_layout() else { return };
+        let Some(c) = self.card.as_ref() else { return };
+        let us = l.us;
+        let r = l.panel;
+        if r.inflate(16.0 * us).to_irect().intersect(&clip).is_empty() {
+            return;
+        }
+        p.shadow(r, 10.0 * us, 14.0 * us, 0.45);
+        p.rrect(r, 10.0 * us, PANEL, 1.0);
+        p.rrect_stroke(r.inflate(-0.5), 10.0 * us, 1.0, BORDER, 0.9);
+        let pad = 16.0 * us;
+        self.text(clip, (r.x + pad) as i32, (r.y + 13.0 * us) as i32, "Claude", 0x8FB0FF, self.fonts.bold);
+        self.text(clip, (r.x + pad) as i32, (r.y + 36.0 * us) as i32, &l.question, TEXT_DIM, self.fonts.normal);
+        for (b, t) in [(l.copy, "Copy"), (l.close, "\u{2715}")] {
+            p.rrect(b, 6.0 * us, 0x34373E, 1.0);
+            let (tw, th) = self.text_size(t, self.fonts.normal);
+            self.text(clip, (b.cx() - tw as f32 / 2.0) as i32, (b.cy() - th as f32 / 2.0) as i32, t, TEXT, self.fonts.normal);
+        }
+        self.text_wrapped(clip, l.text, c.scroll, &c.reply, TEXT, self.fonts.input);
+        if l.content_h > l.text.h + 1.0 {
+            // scrollbar
+            let track = FRect::new(r.x + r.w - 6.0 * us, l.text.y, 3.0 * us, l.text.h);
+            let th = (l.text.h * l.text.h / l.content_h).max(16.0 * us);
+            let ty = track.y + (track.h - th) * (c.scroll / (l.content_h - l.text.h)).clamp(0.0, 1.0);
+            p.rrect(FRect::new(track.x, ty, track.w, th), track.w / 2.0, 0x5A5F68, 1.0);
+        }
+        if !l.footer.is_empty() {
+            let fy = l.text.y + l.text.h + 8.0 * us;
+            self.text(clip, (r.x + pad) as i32, fy as i32, &l.footer, ANSWER, self.fonts.normal);
+        }
+    }
+
     pub fn over_ui(&self, x: i32, y: i32) -> bool {
         let lay = self.layout();
         lay.panel.contains(x, y)
             || self.zoom_rect().contains(x, y)
+            || self.ask_layout().is_some_and(|(c, _)| c.contains(x, y))
+            || self.card_layout().is_some_and(|l| l.panel.contains(x, y))
             || self.update_pill().is_some_and(|(r, _)| r.contains(x, y))
             || (self.popup && self.popup_rects().0.contains(x, y))
             || (self.help && self.help_rect(&lay).contains(x, y))
@@ -678,6 +844,17 @@ impl App {
         } else {
             v.push((11, vec![]));
         }
+        match self.ask_layout() {
+            Some((card, _)) => v.push((hsh(("ask", card.to_irect(), us.to_bits())), vec![card.inflate(16.0 * us).to_irect()])),
+            None => v.push((12, vec![])),
+        }
+        match (self.card_layout(), self.card.as_ref()) {
+            (Some(l), Some(c)) => v.push((
+                hsh(("card", l.panel.to_irect(), c.scroll.to_bits(), c.reply.len(), c.drawn, &l.question)),
+                vec![l.panel.inflate(16.0 * us).to_irect()],
+            )),
+            _ => v.push((13, vec![])),
+        }
         v
     }
 
@@ -741,6 +918,9 @@ impl App {
             let (_, th) = self.text_size(EVAL_TEXT, self.fonts.normal);
             self.text(clip, (r.x + 30.0 * us) as i32, (r.cy() - th as f32 / 2.0) as i32, EVAL_TEXT, TEXT, self.fonts.normal);
         }
+
+        self.draw_card(&mut p, clip);
+        self.draw_ask(&mut p, us, clip);
 
         if let Some((r, s)) = self.tooltip.and_then(|it| self.tooltip_rect(&lay, it)) {
             if !r.inflate(10.0 * us).to_irect().intersect(&clip).is_empty() {

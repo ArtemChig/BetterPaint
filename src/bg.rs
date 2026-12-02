@@ -5,14 +5,14 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-use crate::ai::{ClaudeStatus, EvalOut};
+use crate::ai::{Answer, ClaudeStatus};
 use crate::update::Release;
 
 pub const WM_APP_BG: u32 = WM_APP + 2;
 
 pub enum Event {
-    /// Handwriting evaluation finished.
-    Eval(u64, Result<EvalOut, String>),
+    /// A Claude request ("=" or "/") finished.
+    Eval(u64, Result<Answer, String>),
     /// `claude auth status` result.
     Claude(ClaudeStatus),
     /// Latest release check: Some(release) if newer than this version. `bool` = user asked.
