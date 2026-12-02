@@ -1,0 +1,2060 @@
+//! Application state, input handling, editing operations and frame presentation.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::time::Instant;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteObject, EndPaint, GdiFlush, GetDC,
+    InvalidateRect, ReleaseDC, SelectObject, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE,
+    VK_DOWN, VK_ESCAPE, VK_F1, VK_F10, VK_HOME, VK_LEFT, VK_MENU, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_ADD,
+    VK_SUBTRACT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+};
+use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryPoint, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Defined in Win32_UI_Controls, which we don't otherwise need.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+use crate::canvas::*;
+use crate::gfx::*;
+use crate::platform::{self, wide, Image, Settings};
+use crate::render;
+use crate::ui::{SAction, UpdateState};
+
+// ------------------------------------------------------------------ theme
+pub const BG: u32 = 0x1B1C1F;
+pub const GRID: u32 = 0x26282D;
+pub const PANEL: u32 = 0x2A2C31;
+pub const BORDER: u32 = 0x3C3F46;
+pub const HOVER: u32 = 0x3A3D44;
+pub const ACCENT: u32 = 0x3D6BFF;
+pub const ICON: u32 = 0xD8DBE0;
+pub const TEXT: u32 = 0xE6E8EB;
+pub const TEXT_DIM: u32 = 0x8B9099;
+
+pub const PALETTE: [u32; 11] =
+    [0xFFFFFF, 0x9CA3AF, 0xFF5C5C, 0xFF9F43, 0xFFD93D, 0x4ADE80, 0x2DD4BF, 0x38BDF8, 0x6E8BFF, 0xA78BFA, 0xF472B6];
+pub const PALETTE_NAMES: [&str; 11] =
+    ["White", "Gray", "Red", "Orange", "Yellow", "Green", "Teal", "Sky", "Blue", "Violet", "Pink"];
+pub const BRUSH_PRESETS: [f32; 4] = [2.0, 4.0, 8.0, 16.0];
+pub const ERASER_PRESETS: [f32; 4] = [10.0, 24.0, 48.0, 96.0];
+const SIZE_STEPS: [f32; 26] = [
+    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 28.0, 32.0, 40.0, 48.0, 56.0, 64.0, 80.0, 96.0,
+    128.0, 160.0, 200.0, 256.0, 320.0,
+];
+const MIN_ZOOM: f64 = 0.05;
+const MAX_ZOOM: f64 = 32.0;
+const UNDO_CAP: usize = 768 * 1024 * 1024;
+pub const WM_APP_OPEN: u32 = WM_APP + 1;
+const TIP_TIMER: usize = 1;
+const SPIN_TIMER: usize = 2;
+const TOAST_TIMER: usize = 3;
+/// Color of answers written by "evaluate" (=).
+pub const ANSWER: u32 = 0x4ADE80;
+
+/// A selection sent to Claude that hasn't been answered yet.
+pub struct PendingEval {
+    pub id: u64,
+    pub rect: WRect,
+    pub started: Instant,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+}
+
+/// Brush outlines up to this screen radius are real Windows cursors; bigger ones are drawn by the app.
+pub const HW_RING_MAX: f32 = 120.0;
+
+enum Cur {
+    Sys(*const u16),
+    Ring(f32),
+    Hidden,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Tool {
+    Select,
+    Brush,
+    Eraser,
+    Line,
+    Arrow,
+    Rect,
+    Ellipse,
+}
+pub const TOOLS: [Tool; 7] = [Tool::Select, Tool::Brush, Tool::Eraser, Tool::Line, Tool::Arrow, Tool::Rect, Tool::Ellipse];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UiItem {
+    Tool(Tool),
+    Size(u8),
+    Color(u8),
+    Custom,
+    Undo,
+    Redo,
+    Grid,
+    Help,
+    Settings,
+}
+
+pub struct Floating {
+    pub buf: Vec<u32>,
+    pub rect: WRect,
+    pub txn: Txn,
+    /// Downscaled copies for zoomed-out rendering, built on demand (buf never changes).
+    pub mips: Vec<(usize, usize, Vec<u32>)>,
+}
+
+pub(crate) enum Drag {
+    None,
+    Swallow,
+    Ui(UiItem),
+    Pan { last: (i32, i32) },
+    Stroke { st: Stroke, last: (f64, f64), r: f64 },
+    Shape { st: Stroke, start: (f64, f64), tool: Tool, prev: WRect },
+    SelRect { start: (i32, i32), moved: bool },
+    MoveSel { anchor: (i32, i32), orig: (i32, i32) },
+    ColorSV,
+    ColorHue,
+}
+
+pub enum Deferred {
+    Save(bool),
+    Open,
+    New,
+    Close,
+    SetPos(RECT),
+    Message(String),
+    /// Close without asking (the canvas was already kept), e.g. to restart after an update.
+    Exit,
+}
+
+pub enum Out {
+    Def,
+    Ret(isize),
+    Defer(Deferred, isize),
+}
+
+pub struct Fonts {
+    pub us: f32,
+    pub normal: HFONT,
+    pub bold: HFONT,
+    pub big: HFONT,
+}
+
+pub struct App {
+    pub hwnd: HWND,
+    pub w: i32,
+    pub h: i32,
+    pub dpi: u32,
+    pub memdc: HDC,
+    dib: HBITMAP,
+    orig_bmp: HGDIOBJ,
+    pub dib_px: *mut u32,
+    pub fonts: Fonts,
+    cache: Vec<u32>,
+    cache_view: Option<(f64, f64, f64, bool)>,
+    pub ox: f64,
+    pub oy: f64,
+    pub zoom: f64,
+    pub canvas: Canvas,
+    undo: VecDeque<UndoEntry>,
+    redo: Vec<UndoEntry>,
+    undo_bytes: usize,
+    next_id: u64,
+    saved_id: u64,
+    pub file_path: Option<PathBuf>,
+    pub tool: Tool,
+    pub color: u32,
+    pub custom: u32,
+    pub brush: f32,
+    pub eraser: f32,
+    pub grid: bool,
+    pub sel: Option<WRect>,
+    pub floating: Option<Floating>,
+    pub(crate) drag: Drag,
+    drag_btn: u8,
+    pub mouse: (i32, i32),
+    pub mouse_in: bool,
+    tracking: bool,
+    pub space: bool,
+    pub hover: Option<UiItem>,
+    pub pressed: Option<UiItem>,
+    pub tooltip: Option<UiItem>,
+    tip_warm: bool,
+    pub popup: bool,
+    pub hsv: (f32, f32, f32),
+    pub help: bool,
+    world_dirty: WRect,
+    full_dirty: bool,
+    prev_ov: Vec<(u64, Vec<IRect>)>,
+    threads: usize,
+    last_frame: Instant,
+    wheel_acc: (f64, f64),
+    /// MK_* key flags from the current mouse message (more reliable than GetKeyState).
+    mods: usize,
+    pub evals: Vec<PendingEval>,
+    next_eval: u64,
+    /// Answers that arrived mid-stroke; written once the stroke ends.
+    queued_answers: Vec<(WRect, crate::ai::EvalOut)>,
+    pub toast: Option<Toast>,
+    /// Cached outline cursor: (radius * 4, handle).
+    ring_cursor: Option<(i32, HCURSOR)>,
+    // Settings screen and preferences
+    pub settings_open: bool,
+    pub settings_hover: Option<SAction>,
+    pub update_hover: bool,
+    pub keep_canvas: bool,
+    pub auto_update: bool,
+    pub use_claude_code: bool,
+    install_prompt: bool,
+    // AI sign-in state
+    pub claude: Option<crate::ai::ClaudeStatus>,
+    pub claude_checking: bool,
+    pub api_key: Option<String>,
+    api_key_loaded: bool,
+    pub key_busy: bool,
+    // Updates
+    pub update: UpdateState,
+    /// Restore the kept canvas once the window is up.
+    pub pending_restore: bool,
+    pub pending_open: Option<PathBuf>,
+    title_state: Option<(Option<PathBuf>, bool)>,
+    pub startup_test: Option<PathBuf>,
+}
+
+#[inline]
+fn key_down(vk: u16) -> bool {
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
+
+const MK_SHIFT: usize = 0x0004;
+const MK_CONTROL: usize = 0x0008;
+
+#[inline]
+fn lp_xy(lp: LPARAM) -> (i32, i32) {
+    ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32)
+}
+
+fn make_font(px: f32, weight: i32) -> HFONT {
+    let face = wide("Segoe UI");
+    unsafe { CreateFontW(-(px.round() as i32), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr()) }
+}
+
+fn snap_angle(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = (dx * dx + dy * dy).sqrt();
+    let step = std::f64::consts::PI / 12.0;
+    let ang = (dy.atan2(dx) / step).round() * step;
+    (a.0 + len * ang.cos(), a.1 + len * ang.sin())
+}
+
+fn square(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let m = dx.abs().max(dy.abs());
+    (a.0 + m * dx.signum(), a.1 + m * dy.signum())
+}
+
+fn draw_shape(st: &mut Stroke, cv: &mut Canvas, tool: Tool, a: (f64, f64), b: (f64, f64), r: f64, shift: bool) -> WRect {
+    let mut bb = WRect::EMPTY;
+    match tool {
+        Tool::Line | Tool::Arrow => {
+            let b = if shift { snap_angle(a, b) } else { b };
+            bb = st.capsule(cv, a, b, r);
+            let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            if tool == Tool::Arrow && len > 1.0 {
+                let head = (14.0 + 5.0 * r).min(len * 0.6);
+                let ang = (b.1 - a.1).atan2(b.0 - a.0);
+                for s in [-1.0, 1.0] {
+                    let th = ang + std::f64::consts::PI + s * 0.5;
+                    let p = (b.0 + head * th.cos(), b.1 + head * th.sin());
+                    bb = bb.union(&st.capsule(cv, b, p, r));
+                }
+            }
+        }
+        Tool::Rect => {
+            let b = if shift { square(a, b) } else { b };
+            let pts = [a, (b.0, a.1), b, (a.0, b.1), a];
+            for s in pts.windows(2) {
+                bb = bb.union(&st.capsule(cv, s[0], s[1], r));
+            }
+        }
+        Tool::Ellipse => {
+            let b = if shift { square(a, b) } else { b };
+            let (cx, cy) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            let (rx, ry) = (((b.0 - a.0) / 2.0).abs(), ((b.1 - a.1) / 2.0).abs());
+            if rx < 0.5 && ry < 0.5 {
+                bb = st.capsule(cv, (cx, cy), (cx, cy), r);
+            } else {
+                let per = std::f64::consts::TAU * ((rx * rx + ry * ry) / 2.0).sqrt();
+                let n = ((per / 3.0) as usize).clamp(16, 1500);
+                let pt = |i: usize| {
+                    let t = i as f64 / n as f64 * std::f64::consts::TAU;
+                    (cx + rx * t.cos(), cy + ry * t.sin())
+                };
+                let mut p0 = pt(0);
+                for i in 1..=n {
+                    let p1 = pt(i);
+                    bb = bb.union(&st.capsule(cv, p0, p1, r));
+                    p0 = p1;
+                }
+            }
+        }
+        _ => {}
+    }
+    bb
+}
+
+impl App {
+    pub fn new(hwnd: HWND, s: &Settings) -> Box<App> {
+        let (memdc, dpi) = unsafe {
+            let sdc = GetDC(hwnd);
+            let m = CreateCompatibleDC(sdc);
+            ReleaseDC(hwnd, sdc);
+            (m, GetDpiForWindow(hwnd).max(96))
+        };
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+        let mut app = Box::new(App {
+            hwnd,
+            w: 0,
+            h: 0,
+            dpi,
+            memdc,
+            dib: null_mut(),
+            orig_bmp: null_mut(),
+            dib_px: null_mut(),
+            fonts: Fonts { us: 0.0, normal: null_mut(), bold: null_mut(), big: null_mut() },
+            cache: Vec::new(),
+            cache_view: None,
+            ox: 0.0,
+            oy: 0.0,
+            zoom: 1.0,
+            canvas: Canvas::default(),
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            undo_bytes: 0,
+            next_id: 0,
+            saved_id: 0,
+            file_path: None,
+            tool: Tool::Brush,
+            color: s.color,
+            custom: s.custom,
+            brush: s.brush,
+            eraser: s.eraser,
+            grid: s.grid,
+            sel: None,
+            floating: None,
+            drag: Drag::None,
+            drag_btn: 0,
+            mouse: (-1000, -1000),
+            mouse_in: false,
+            tracking: false,
+            space: false,
+            hover: None,
+            pressed: None,
+            tooltip: None,
+            tip_warm: false,
+            popup: false,
+            hsv: rgb_to_hsv(s.custom),
+            help: false,
+            world_dirty: WRect::EMPTY,
+            full_dirty: true,
+            prev_ov: Vec::new(),
+            threads,
+            last_frame: Instant::now(),
+            wheel_acc: (0.0, 0.0),
+            mods: 0,
+            evals: Vec::new(),
+            next_eval: 0,
+            queued_answers: Vec::new(),
+            toast: None,
+            ring_cursor: None,
+            settings_open: false,
+            settings_hover: None,
+            update_hover: false,
+            keep_canvas: s.keep_canvas,
+            auto_update: s.auto_update,
+            use_claude_code: s.use_claude_code,
+            install_prompt: s.install_prompt,
+            claude: None,
+            claude_checking: false,
+            api_key: None,
+            api_key_loaded: false,
+            key_busy: false,
+            update: UpdateState::Idle,
+            pending_restore: false,
+            pending_open: None,
+            title_state: None,
+            startup_test: None,
+        });
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(hwnd, &mut rc) };
+        app.resize(rc.right - rc.left, rc.bottom - rc.top);
+        app
+    }
+
+    // -------------------------------------------------------------- basics
+
+    pub fn scale(&self) -> f32 {
+        self.dpi as f32 / 96.0
+    }
+
+    pub fn invalidate(&self) {
+        let r = RECT { left: 0, top: 0, right: 1, bottom: 1 };
+        unsafe { InvalidateRect(self.hwnd, &r, 0) };
+    }
+
+    fn mark_world(&mut self, r: WRect) {
+        if !r.is_empty() {
+            self.world_dirty = self.world_dirty.union(&r);
+            self.invalidate();
+        }
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if w == self.w && h == self.h && !self.dib_px.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.dib.is_null() {
+                SelectObject(self.memdc, self.orig_bmp);
+                DeleteObject(self.dib);
+                self.dib = null_mut();
+                self.dib_px = null_mut();
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits = null_mut();
+            let dib = CreateDIBSection(self.memdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if dib.is_null() || bits.is_null() {
+                return;
+            }
+            let old = SelectObject(self.memdc, dib);
+            if self.orig_bmp.is_null() {
+                self.orig_bmp = old;
+            }
+            self.dib = dib;
+            self.dib_px = bits as *mut u32;
+        }
+        self.w = w;
+        self.h = h;
+        self.cache = vec![0u32; (w as usize) * (h as usize)];
+        self.full_dirty = true;
+        self.ensure_fonts();
+        self.invalidate();
+    }
+
+    pub fn ensure_fonts(&mut self) {
+        let us = self.layout().us;
+        if (us - self.fonts.us).abs() < 0.01 && !self.fonts.normal.is_null() {
+            return;
+        }
+        unsafe {
+            for f in [self.fonts.normal, self.fonts.bold, self.fonts.big] {
+                if !f.is_null() {
+                    DeleteObject(f);
+                }
+            }
+        }
+        self.fonts = Fonts { us, normal: make_font(13.0 * us, 400), bold: make_font(13.0 * us, 600), big: make_font(17.0 * us, 600) };
+    }
+
+    pub fn wxf(&self, sx: i32) -> f64 {
+        (sx as f64 + 0.5 - self.ox) / self.zoom
+    }
+    pub fn wyf(&self, sy: i32) -> f64 {
+        (sy as f64 + 0.5 - self.oy) / self.zoom
+    }
+    pub fn wxi(&self, sx: i32) -> i32 {
+        self.wxf(sx).floor() as i32
+    }
+    pub fn wyi(&self, sy: i32) -> i32 {
+        self.wyf(sy).floor() as i32
+    }
+
+    /// Screen pixels that may show world rect `r` (clipped to the window).
+    pub fn world_to_screen(&self, r: WRect) -> IRect {
+        let a = 1i32 << render::mip_level(self.zoom);
+        let x0 = r.x0.div_euclid(a) * a;
+        let y0 = r.y0.div_euclid(a) * a;
+        let x1 = (r.x1.saturating_add(a - 1)).div_euclid(a) * a;
+        let y1 = (r.y1.saturating_add(a - 1)).div_euclid(a) * a;
+        let z = self.zoom;
+        IRect::new(
+            (self.ox + x0 as f64 * z).floor() as i32 - 2,
+            (self.oy + y0 as f64 * z).floor() as i32 - 2,
+            (self.ox + x1 as f64 * z).ceil() as i32 + 2,
+            (self.oy + y1 as f64 * z).ceil() as i32 + 2,
+        )
+        .intersect(&IRect::new(0, 0, self.w, self.h))
+    }
+
+    /// Exact screen rectangle of a world rect (for outlines).
+    pub fn sel_screen(&self, r: WRect) -> IRect {
+        let z = self.zoom;
+        IRect::new(
+            (self.ox + r.x0 as f64 * z).round() as i32,
+            (self.oy + r.y0 as f64 * z).round() as i32,
+            (self.ox + r.x1 as f64 * z).round() as i32,
+            (self.oy + r.y1 as f64 * z).round() as i32,
+        )
+    }
+
+    pub fn cur_size(&self) -> f32 {
+        if self.tool == Tool::Eraser {
+            self.eraser
+        } else {
+            self.brush
+        }
+    }
+
+    fn set_cur_size(&mut self, v: f32) {
+        if self.tool == Tool::Eraser {
+            self.eraser = v;
+        } else {
+            self.brush = v;
+        }
+        self.invalidate();
+    }
+
+    fn step_size(&mut self, dir: i32) {
+        let cur = self.cur_size();
+        let v = if dir > 0 {
+            SIZE_STEPS.iter().copied().find(|&s| s > cur + 0.01).unwrap_or(cur)
+        } else {
+            SIZE_STEPS.iter().rev().copied().find(|&s| s < cur - 0.01).unwrap_or(cur)
+        };
+        self.set_cur_size(v);
+    }
+
+    fn top_id(&self) -> u64 {
+        self.undo.back().map_or(0, |e| e.id)
+    }
+
+    pub fn has_content(&self) -> bool {
+        !self.canvas.tiles.is_empty() || self.floating.is_some()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.top_id() != self.saved_id || self.floating.is_some()
+    }
+
+    pub fn needs_save_prompt(&self) -> bool {
+        self.is_dirty() && (self.has_content() || self.file_path.is_some())
+    }
+
+    pub fn doc_name(&self) -> String {
+        self.file_path.as_deref().map(platform::file_name).unwrap_or_else(|| "Untitled".into())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty() || self.floating.is_some()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    fn ctrl(&self) -> bool {
+        self.mods & MK_CONTROL != 0 || key_down(VK_CONTROL)
+    }
+
+    fn shift(&self) -> bool {
+        self.mods & MK_SHIFT != 0 || key_down(VK_SHIFT)
+    }
+
+    fn is_drawing(&self) -> bool {
+        matches!(self.drag, Drag::Stroke { .. } | Drag::Shape { .. })
+    }
+
+    // -------------------------------------------------------------- presenting
+
+    fn compose(&mut self, sr: IRect) {
+        if sr.is_empty() {
+            return;
+        }
+        let level = render::mip_level(self.zoom);
+        if level > 0 {
+            let m = 2i32 << level;
+            let wr = WRect::new(self.wxi(sr.x0) - m, self.wyi(sr.y0) - m, self.wxi(sr.x1) + m, self.wyi(sr.y1) + m);
+            let (a, b, c, d) = wr.tiles();
+            self.canvas.ensure_mips(a, b, c, d);
+            if let Some(f) = &mut self.floating {
+                if f.mips.len() < level as usize {
+                    f.mips = render::build_image_mips(&f.buf, f.rect.w() as usize, f.rect.h() as usize, level);
+                }
+            }
+        }
+        let params = render::Params {
+            canvas: &self.canvas,
+            ox: self.ox,
+            oy: self.oy,
+            zoom: self.zoom,
+            level,
+            bg: BG,
+            grid: if self.grid { Some((GRID, render::grid_spacing(self.zoom))) } else { None },
+            floating: self.floating.as_ref().map(|f| render::Float { buf: &f.buf, rect: f.rect, mips: &f.mips }),
+        };
+        render::compose(&mut self.cache, self.w as usize, sr, &params, self.threads);
+    }
+
+    pub fn frame(&mut self, hdc: HDC, sys: Option<IRect>) {
+        if self.w <= 0 || self.h <= 0 || self.dib_px.is_null() {
+            return;
+        }
+        self.ensure_fonts();
+        let screen = IRect::new(0, 0, self.w, self.h);
+        let mut rects: Vec<IRect> = Vec::new();
+        let mut full = false;
+        match self.cache_view {
+            Some((cox, coy, cz, cg)) if !self.full_dirty && cz == self.zoom && cg == self.grid => {
+                let dx = (self.ox - cox).round() as i64;
+                let dy = (self.oy - coy).round() as i64;
+                if dx != 0 || dy != 0 {
+                    full = true;
+                    if dx.abs() >= self.w as i64 || dy.abs() >= self.h as i64 {
+                        self.compose(screen);
+                    } else {
+                        for strip in render::scroll(&mut self.cache, self.w, self.h, dx as i32, dy as i32) {
+                            self.compose(strip);
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.compose(screen);
+                full = true;
+                self.world_dirty = WRect::EMPTY;
+            }
+        }
+        self.full_dirty = false;
+        self.cache_view = Some((self.ox, self.oy, self.zoom, self.grid));
+        if !self.world_dirty.is_empty() {
+            let sr = self.world_to_screen(self.world_dirty);
+            self.world_dirty = WRect::EMPTY;
+            if !sr.is_empty() {
+                self.compose(sr);
+                rects.push(sr);
+            }
+        }
+        let ov = self.overlay_states();
+        if full {
+            rects.clear();
+            rects.push(screen);
+        } else {
+            for (i, cur) in ov.iter().enumerate() {
+                let prev = self.prev_ov.get(i);
+                if prev.map(|p| p.0) != Some(cur.0) {
+                    if let Some(p) = prev {
+                        rects.extend_from_slice(&p.1);
+                    }
+                    rects.extend_from_slice(&cur.1);
+                }
+            }
+            if let Some(r) = sys {
+                rects.push(r);
+            }
+        }
+        let w = self.w as usize;
+        let mut drawn: Vec<IRect> = Vec::with_capacity(rects.len());
+        for r in rects {
+            let r = r.intersect(&screen);
+            if r.is_empty() || drawn.iter().any(|d| d.union(&r) == *d) {
+                continue;
+            }
+            unsafe {
+                GdiFlush();
+                let dib = std::slice::from_raw_parts_mut(self.dib_px, w * self.h as usize);
+                for y in r.y0..r.y1 {
+                    let o = y as usize * w;
+                    dib[o + r.x0 as usize..o + r.x1 as usize].copy_from_slice(&self.cache[o + r.x0 as usize..o + r.x1 as usize]);
+                }
+            }
+            self.draw_overlays(r);
+            drawn.push(r);
+        }
+        unsafe {
+            GdiFlush();
+            for r in &drawn {
+                BitBlt(hdc, r.x0, r.y0, r.w(), r.h(), self.memdc, r.x0, r.y0, SRCCOPY);
+            }
+        }
+        self.prev_ov = ov;
+        self.last_frame = Instant::now();
+        self.update_title();
+    }
+
+    fn present_now(&mut self) {
+        unsafe {
+            let hdc = GetDC(self.hwnd);
+            self.frame(hdc, None);
+            ReleaseDC(self.hwnd, hdc);
+            ValidateRect(self.hwnd, std::ptr::null());
+        }
+    }
+
+    pub fn update_title(&mut self) {
+        let dirty = self.is_dirty() && (self.has_content() || self.file_path.is_some());
+        let st = (self.file_path.clone(), dirty);
+        if self.title_state.as_ref() == Some(&st) {
+            return;
+        }
+        self.title_state = Some(st);
+        let t = if self.file_path.is_none() && !dirty {
+            "BetterPaint".to_string()
+        } else {
+            format!("{}{} - BetterPaint", self.doc_name(), if dirty { "*" } else { "" })
+        };
+        let wt = wide(&t);
+        unsafe { SetWindowTextW(self.hwnd, wt.as_ptr()) };
+    }
+
+    // -------------------------------------------------------------- messages
+
+    pub fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Out {
+        match msg {
+            WM_PAINT => {
+                unsafe {
+                    // BeginPaint's DC is clipped to the invalid region (we only invalidate a 1x1
+                    // pixel as a "frame needed" signal), so validate here and blit through an
+                    // unclipped window DC.
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    BeginPaint(self.hwnd, &mut ps);
+                    let rc = ps.rcPaint;
+                    EndPaint(self.hwnd, &ps);
+                    let hdc = GetDC(self.hwnd);
+                    self.frame(hdc, Some(IRect::new(rc.left, rc.top, rc.right, rc.bottom)));
+                    ReleaseDC(self.hwnd, hdc);
+                }
+                if let Some(p) = self.startup_test.take() {
+                    let ms = crate::ms_since_process_start();
+                    let _ = std::fs::write(p, format!("{ms:.1}"));
+                    unsafe { PostQuitMessage(0) };
+                }
+                Out::Ret(0)
+            }
+            WM_ERASEBKGND => Out::Ret(1),
+            WM_SIZE => {
+                if wp as u32 != SIZE_MINIMIZED {
+                    let (w, h) = ((lp & 0xFFFF) as i32, ((lp >> 16) & 0xFFFF) as i32);
+                    self.resize(w, h);
+                }
+                Out::Ret(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lp_xy(lp);
+                self.mods = wp;
+                self.on_move(x, y);
+                Out::Ret(0)
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                let (x, y) = lp_xy(lp);
+                let b = match msg {
+                    WM_LBUTTONDOWN => 1,
+                    WM_RBUTTONDOWN => 2,
+                    _ => 3,
+                };
+                self.mods = wp;
+                self.on_down(b, x, y);
+                self.apply_cursor();
+                Out::Ret(0)
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                let (x, y) = lp_xy(lp);
+                let b = match msg {
+                    WM_LBUTTONUP => 1,
+                    WM_RBUTTONUP => 2,
+                    _ => 3,
+                };
+                self.on_up(b, x, y);
+                Out::Ret(0)
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
+                let (sx, sy) = lp_xy(lp);
+                let mut pt = POINT { x: sx, y: sy };
+                unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt) };
+                self.mods = wp & 0xFFFF;
+                self.on_wheel(delta, msg == WM_MOUSEHWHEEL, pt.x, pt.y);
+                if self.mouse_in {
+                    self.apply_cursor();
+                }
+                Out::Ret(0)
+            }
+            WM_MOUSELEAVE => {
+                self.tracking = false;
+                self.mouse_in = false;
+                self.hover = None;
+                self.tooltip = None;
+                self.invalidate();
+                Out::Ret(0)
+            }
+            WM_SETCURSOR => {
+                if (lp & 0xFFFF) as u32 == HTCLIENT {
+                    self.apply_cursor();
+                    Out::Ret(1)
+                } else {
+                    Out::Def
+                }
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let out = self.on_key(wp as u16, true, msg == WM_SYSKEYDOWN, lp);
+                if self.mouse_in {
+                    self.apply_cursor();
+                }
+                out
+            }
+            WM_KEYUP | WM_SYSKEYUP => self.on_key(wp as u16, false, msg == WM_SYSKEYUP, lp),
+            WM_TIMER => {
+                match wp {
+                    TIP_TIMER => {
+                        unsafe { KillTimer(self.hwnd, TIP_TIMER) };
+                        if self.hover.is_some() && matches!(self.drag, Drag::None) {
+                            self.tooltip = self.hover;
+                            self.tip_warm = true;
+                            self.invalidate();
+                        }
+                    }
+                    SPIN_TIMER => {
+                        if self.evals.is_empty() {
+                            unsafe { KillTimer(self.hwnd, SPIN_TIMER) };
+                        }
+                        self.invalidate();
+                    }
+                    TOAST_TIMER => {
+                        unsafe { KillTimer(self.hwnd, TOAST_TIMER) };
+                        self.toast = None;
+                        self.invalidate();
+                    }
+                    _ => {}
+                }
+                Out::Ret(0)
+            }
+            crate::bg::WM_APP_BG => self.receive_bg(),
+            WM_CAPTURECHANGED => {
+                if lp as HWND != self.hwnd {
+                    self.finish_drag(false);
+                }
+                Out::Ret(0)
+            }
+            WM_KILLFOCUS => {
+                self.space = false;
+                self.finish_drag(false);
+                Out::Def
+            }
+            WM_DPICHANGED => {
+                self.dpi = ((wp & 0xFFFF) as u32).max(96);
+                self.full_dirty = true;
+                self.ensure_fonts();
+                let r = unsafe { *(lp as *const RECT) };
+                Out::Defer(Deferred::SetPos(r), 0)
+            }
+            WM_GETMINMAXINFO => {
+                let mmi = lp as *mut MINMAXINFO;
+                let s = self.scale();
+                unsafe {
+                    (*mmi).ptMinTrackSize = POINT { x: (420.0 * s) as i32, y: (300.0 * s) as i32 };
+                }
+                Out::Ret(0)
+            }
+            WM_DROPFILES => {
+                let hdrop = wp as HDROP;
+                let files = platform::dropped_files(hdrop);
+                let mut pt = POINT { x: 0, y: 0 };
+                unsafe {
+                    DragQueryPoint(hdrop, &mut pt);
+                    DragFinish(hdrop);
+                }
+                if let Some(p) = platform::first_image(&files) {
+                    match platform::load_image_file(&p) {
+                        Ok(img) => self.place_image(img, Some((pt.x, pt.y))),
+                        Err(e) => return Out::Defer(Deferred::Message(e), 0),
+                    }
+                }
+                Out::Ret(0)
+            }
+            WM_APP_OPEN => {
+                if std::mem::take(&mut self.pending_restore) {
+                    self.restore_session();
+                }
+                if let Some(p) = self.pending_open.take() {
+                    let as_doc = !self.has_content();
+                    if let Err(e) = self.open_path(p, as_doc) {
+                        return Out::Defer(Deferred::Message(e), 0);
+                    }
+                }
+                Out::Ret(0)
+            }
+            WM_CLOSE => Out::Defer(Deferred::Close, 0),
+            WM_DESTROY => {
+                self.save_settings();
+                unsafe { PostQuitMessage(0) };
+                Out::Ret(0)
+            }
+            _ => Out::Def,
+        }
+    }
+
+    // -------------------------------------------------------------- cursor
+
+    /// Screen-space radius of the brush outline under the mouse, when a drawing tool is active there.
+    pub fn brush_radius(&self) -> Option<f32> {
+        let (x, y) = self.mouse;
+        let size = match &self.drag {
+            Drag::Stroke { r, .. } => (*r * 2.0) as f32,
+            Drag::Shape { .. } => self.brush,
+            Drag::None => {
+                if self.help || self.popup || self.settings_open || self.space || self.over_ui(x, y) {
+                    return None;
+                }
+                match self.tool {
+                    Tool::Select => return None,
+                    Tool::Eraser => self.eraser,
+                    _ => self.brush,
+                }
+            }
+            _ => return None,
+        };
+        // Tiny brushes still get a findable circle.
+        Some((size * 0.5 * self.zoom as f32).max(3.0))
+    }
+
+    fn cursor_kind(&self) -> Cur {
+        let (x, y) = self.mouse;
+        let ring = |r: f32| if r <= HW_RING_MAX { Cur::Ring(r) } else { Cur::Hidden };
+        match self.drag {
+            Drag::Pan { .. } | Drag::MoveSel { .. } => return Cur::Sys(IDC_SIZEALL),
+            Drag::Ui(_) | Drag::ColorSV | Drag::ColorHue | Drag::Swallow => return Cur::Sys(IDC_ARROW),
+            Drag::SelRect { .. } => return Cur::Sys(IDC_CROSS),
+            Drag::Stroke { .. } | Drag::Shape { .. } => return self.brush_radius().map_or(Cur::Sys(IDC_CROSS), ring),
+            Drag::None => {}
+        }
+        if self.help || self.popup || self.settings_open || self.over_ui(x, y) {
+            return Cur::Sys(if self.update_hover || self.settings_hover.is_some() { IDC_HAND } else { IDC_ARROW });
+        }
+        if self.space {
+            return Cur::Sys(IDC_SIZEALL);
+        }
+        if self.tool == Tool::Select {
+            let (wx, wy) = (self.wxi(x), self.wyi(y));
+            let over_sel = self.floating.as_ref().is_some_and(|f| f.rect.contains(wx, wy))
+                || self.sel.is_some_and(|r| r.contains(wx, wy));
+            return Cur::Sys(if over_sel { IDC_SIZEALL } else { IDC_CROSS });
+        }
+        self.brush_radius().map_or(Cur::Sys(IDC_CROSS), ring)
+    }
+
+    /// Set the mouse cursor. Drawing tools get a Photoshop-style outline circle of the brush
+    /// size, built as a real cursor (moves with zero lag); huge brushes are drawn by the app.
+    pub fn apply_cursor(&mut self) {
+        let h = match self.cursor_kind() {
+            Cur::Sys(id) => unsafe { LoadCursorW(null_mut(), id) },
+            Cur::Hidden => null_mut(),
+            Cur::Ring(r) => {
+                let key = (r * 4.0).round() as i32;
+                match self.ring_cursor {
+                    Some((k, h)) if k == key => h,
+                    _ => {
+                        let h = platform::ring_cursor(r);
+                        if let Some((_, old)) = self.ring_cursor.replace((key, h)) {
+                            unsafe { SetCursor(h) };
+                            unsafe { DestroyCursor(old) };
+                        }
+                        h
+                    }
+                }
+            }
+        };
+        unsafe { SetCursor(h) };
+    }
+
+    // -------------------------------------------------------------- mouse
+
+    fn on_down(&mut self, btn: u8, x: i32, y: i32) {
+        self.mouse = (x, y);
+        if !matches!(self.drag, Drag::None) {
+            return;
+        }
+        unsafe {
+            SetCapture(self.hwnd);
+            KillTimer(self.hwnd, TIP_TIMER);
+        }
+        self.drag_btn = btn;
+        self.tooltip = None;
+        self.invalidate();
+        let ctrl = self.ctrl();
+        let alt = key_down(VK_MENU);
+
+        if self.settings_open {
+            self.drag = Drag::Swallow;
+            if btn == 1 {
+                if let Some(a) = self.settings_hit(x, y) {
+                    self.settings_action(a);
+                } else if !self.settings_layout().panel.contains(x, y) {
+                    self.settings_open = false;
+                }
+            }
+            return;
+        }
+        if btn == 1 && self.update_pill().is_some_and(|(r, _)| r.contains(x, y)) {
+            self.drag = Drag::Swallow;
+            self.install_update();
+            return;
+        }
+        if self.help {
+            self.help = false;
+            self.drag = Drag::Swallow;
+            return;
+        }
+        if self.popup {
+            let (panel, sv, hue) = self.popup_rects();
+            if btn == 1 && sv.contains(x, y) {
+                self.drag = Drag::ColorSV;
+                self.drag_color(x, y, false);
+                return;
+            }
+            if btn == 1 && hue.contains(x, y) {
+                self.drag = Drag::ColorHue;
+                self.drag_color(x, y, true);
+                return;
+            }
+            if panel.contains(x, y) {
+                self.drag = Drag::Swallow;
+                return;
+            }
+            self.popup = false;
+            let hit = self.hit_ui(x, y);
+            if hit.is_none() || hit == Some(UiItem::Custom) {
+                self.drag = Drag::Swallow;
+                return;
+            }
+        }
+        if btn == 1 {
+            if let Some(it) = self.hit_ui(x, y) {
+                self.pressed = Some(it);
+                self.drag = Drag::Ui(it);
+                return;
+            }
+        }
+        if self.layout().panel.contains(x, y) {
+            self.drag = Drag::Swallow;
+            return;
+        }
+        if btn == 1 && self.zoom_rect().contains(x, y) {
+            self.set_zoom_center(1.0);
+            self.drag = Drag::Swallow;
+            return;
+        }
+        if btn == 3 || (btn == 1 && self.space) || (btn == 2 && self.tool == Tool::Select) {
+            self.drag = Drag::Pan { last: (x, y) };
+            self.apply_cursor();
+            return;
+        }
+        if btn == 1 && alt {
+            self.eyedrop(x, y);
+            self.drag = Drag::Swallow;
+            return;
+        }
+        let p = (self.wxf(x), self.wyf(y));
+        if btn == 2 {
+            self.begin_stroke(true, p);
+            return;
+        }
+        if btn != 1 {
+            self.drag = Drag::Swallow;
+            return;
+        }
+        match self.tool {
+            Tool::Select => self.select_down(x, y, ctrl),
+            Tool::Brush => self.begin_stroke(false, p),
+            Tool::Eraser => self.begin_stroke(true, p),
+            t => {
+                self.commit_floating();
+                self.sel = None;
+                let r = self.brush as f64 / 2.0;
+                let mut st = Stroke::new(false, 0xFF00_0000 | self.color);
+                let bb = draw_shape(&mut st, &mut self.canvas, t, p, p, r, false);
+                self.mark_world(bb);
+                self.drag = Drag::Shape { st, start: p, tool: t, prev: bb };
+            }
+        }
+    }
+
+    fn begin_stroke(&mut self, erase: bool, p: (f64, f64)) {
+        self.commit_floating();
+        self.sel = None;
+        let size = if erase { self.eraser } else { self.brush } as f64;
+        let r = size / 2.0;
+        let mut st = Stroke::new(erase, 0xFF00_0000 | self.color);
+        let bb = st.capsule(&mut self.canvas, p, p, r);
+        self.mark_world(bb);
+        self.drag = Drag::Stroke { st, last: p, r };
+    }
+
+    fn select_down(&mut self, x: i32, y: i32, ctrl: bool) {
+        let (wx, wy) = (self.wxi(x), self.wyi(y));
+        if let Some(f) = &mut self.floating {
+            if f.rect.contains(wx, wy) {
+                if ctrl {
+                    let Floating { buf, rect, txn, .. } = &mut *f;
+                    self.canvas.stamp(txn, buf, *rect);
+                    self.world_dirty = self.world_dirty.union(rect);
+                }
+                self.drag = Drag::MoveSel { anchor: (x, y), orig: (f.rect.x0, f.rect.y0) };
+                self.apply_cursor();
+                return;
+            }
+        }
+        if let Some(r) = self.sel {
+            if r.contains(wx, wy) {
+                self.lift(r, ctrl);
+                self.drag = Drag::MoveSel { anchor: (x, y), orig: (r.x0, r.y0) };
+                self.apply_cursor();
+                return;
+            }
+        }
+        self.commit_floating();
+        self.sel = None;
+        self.drag = Drag::SelRect { start: (wx, wy), moved: false };
+    }
+
+    fn on_move(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        self.mouse_in = true;
+        if !self.tracking {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe { TrackMouseEvent(&mut t) };
+            self.tracking = true;
+        }
+        if matches!(self.drag, Drag::None) {
+            let sh = if self.settings_open { self.settings_hit(x, y) } else { None };
+            let uh = self.update_pill().is_some_and(|(r, _)| r.contains(x, y));
+            if sh != self.settings_hover || uh != self.update_hover {
+                self.settings_hover = sh;
+                self.update_hover = uh;
+            }
+            let h = if self.settings_open { None } else { self.hit_ui(x, y) };
+            if h != self.hover {
+                self.hover = h;
+                self.tooltip = None;
+                unsafe {
+                    if h.is_some() {
+                        SetTimer(self.hwnd, TIP_TIMER, if self.tip_warm { 60 } else { 550 }, None);
+                    } else {
+                        KillTimer(self.hwnd, TIP_TIMER);
+                        if !self.layout().panel.contains(x, y) {
+                            self.tip_warm = false;
+                        }
+                    }
+                }
+            }
+            self.invalidate();
+            return;
+        }
+        let (wxf, wyf) = (self.wxf(x), self.wyf(y));
+        let (wx, wy) = (self.wxi(x), self.wyi(y));
+        let shift = self.shift();
+        let hit = if matches!(self.drag, Drag::Ui(_)) { self.hit_ui(x, y) } else { None };
+        let zoom = self.zoom;
+        let mut dirty = WRect::EMPTY;
+        let mut color_drag = None;
+        match &mut self.drag {
+            Drag::Pan { last } => {
+                let (dx, dy) = (x - last.0, y - last.1);
+                *last = (x, y);
+                self.ox += dx as f64;
+                self.oy += dy as f64;
+            }
+            Drag::Stroke { st, last, r } => {
+                if (wxf, wyf) != *last {
+                    dirty = st.capsule(&mut self.canvas, *last, (wxf, wyf), *r);
+                    *last = (wxf, wyf);
+                }
+            }
+            Drag::Shape { st, start, tool, prev } => {
+                st.reset_region(&mut self.canvas, *prev);
+                let r = self.brush as f64 / 2.0;
+                let bb = draw_shape(st, &mut self.canvas, *tool, *start, (wxf, wyf), r, shift);
+                dirty = prev.union(&bb);
+                *prev = bb;
+            }
+            Drag::SelRect { start, moved } => {
+                if (wx, wy) != *start {
+                    *moved = true;
+                }
+                if *moved {
+                    self.sel = Some(WRect::new(start.0.min(wx), start.1.min(wy), start.0.max(wx) + 1, start.1.max(wy) + 1));
+                }
+            }
+            Drag::MoveSel { anchor, orig } => {
+                if let Some(f) = &mut self.floating {
+                    let nx = orig.0 + ((x - anchor.0) as f64 / zoom).round() as i32;
+                    let ny = orig.1 + ((y - anchor.1) as f64 / zoom).round() as i32;
+                    if nx != f.rect.x0 || ny != f.rect.y0 {
+                        let old = f.rect;
+                        f.rect = old.offset(nx - old.x0, ny - old.y0);
+                        dirty = old.union(&f.rect);
+                    }
+                }
+            }
+            Drag::ColorSV => color_drag = Some(false),
+            Drag::ColorHue => color_drag = Some(true),
+            Drag::Ui(it) => {
+                self.pressed = if hit == Some(*it) { Some(*it) } else { None };
+            }
+            Drag::Swallow | Drag::None => {}
+        }
+        if let Some(h) = color_drag {
+            self.drag_color(x, y, h);
+        }
+        self.mark_world(dirty);
+        self.invalidate();
+        if self.last_frame.elapsed().as_millis() > 30 {
+            self.present_now();
+        }
+    }
+
+    fn on_up(&mut self, btn: u8, x: i32, y: i32) {
+        self.mouse = (x, y);
+        if matches!(self.drag, Drag::None) {
+            unsafe { ReleaseCapture() };
+            return;
+        }
+        if btn != self.drag_btn {
+            return;
+        }
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        unsafe { ReleaseCapture() };
+        self.end(drag, Some((x, y)));
+    }
+
+    fn finish_drag(&mut self, _activate: bool) {
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        self.end(drag, None);
+    }
+
+    fn end(&mut self, drag: Drag, at: Option<(i32, i32)>) {
+        match drag {
+            Drag::Ui(it) => {
+                self.pressed = None;
+                if let Some((x, y)) = at {
+                    if self.hit_ui(x, y) == Some(it) {
+                        self.activate(it);
+                    }
+                }
+            }
+            Drag::Stroke { st, .. } | Drag::Shape { st, .. } => self.commit(st.txn),
+            Drag::SelRect { moved, .. } => {
+                if !moved {
+                    self.sel = None;
+                }
+            }
+            _ => {}
+        }
+        for (r, o) in std::mem::take(&mut self.queued_answers) {
+            self.write_answer(r, o);
+        }
+        self.apply_cursor();
+        self.invalidate();
+    }
+
+    fn on_wheel(&mut self, delta: i32, horizontal: bool, sx: i32, sy: i32) {
+        let notches = delta as f64 / 120.0;
+        if !horizontal && self.ctrl() {
+            self.zoom_at(1.2f64.powf(notches), sx, sy);
+            return;
+        }
+        if !horizontal && key_down(VK_MENU) {
+            self.step_size(if delta > 0 { 1 } else { -1 });
+            return;
+        }
+        let amt = notches * 100.0 * self.scale() as f64;
+        if horizontal {
+            self.wheel_acc.0 -= amt;
+        } else if self.shift() {
+            self.wheel_acc.0 += amt;
+        } else {
+            self.wheel_acc.1 += amt;
+        }
+        let dx = self.wheel_acc.0.trunc();
+        let dy = self.wheel_acc.1.trunc();
+        self.wheel_acc.0 -= dx;
+        self.wheel_acc.1 -= dy;
+        self.ox += dx;
+        self.oy += dy;
+        self.invalidate();
+    }
+
+    pub fn zoom_at(&mut self, factor: f64, sx: i32, sy: i32) {
+        let mut nz = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (nz - 1.0).abs() < 0.03 {
+            nz = 1.0;
+        }
+        if nz == self.zoom {
+            return;
+        }
+        let (cx, cy) = (sx as f64, sy as f64);
+        self.ox = (cx - (cx - self.ox) * nz / self.zoom).round();
+        self.oy = (cy - (cy - self.oy) * nz / self.zoom).round();
+        self.zoom = nz;
+        self.invalidate();
+    }
+
+    fn set_zoom_center(&mut self, z: f64) {
+        let f = z / self.zoom;
+        self.zoom_at(f, self.w / 2, self.h / 2);
+    }
+
+    fn drag_color(&mut self, x: i32, y: i32, hue: bool) {
+        let (_, sv, hb) = self.popup_rects();
+        if hue {
+            self.hsv.0 = ((y as f32 + 0.5 - hb.y) / hb.h).clamp(0.0, 0.999);
+        } else {
+            self.hsv.1 = ((x as f32 + 0.5 - sv.x) / sv.w).clamp(0.0, 1.0);
+            self.hsv.2 = 1.0 - ((y as f32 + 0.5 - sv.y) / sv.h).clamp(0.0, 1.0);
+        }
+        self.custom = hsv_to_rgb(self.hsv.0, self.hsv.1, self.hsv.2);
+        self.color = self.custom;
+        self.invalidate();
+    }
+
+    fn eyedrop(&mut self, x: i32, y: i32) {
+        let (wx, wy) = (self.wxi(x), self.wyi(y));
+        let mut p = self.canvas.pixel(wx, wy);
+        if let Some(f) = &self.floating {
+            if f.rect.contains(wx, wy) {
+                let v = f.buf[((wy - f.rect.y0) * f.rect.w() + (wx - f.rect.x0)) as usize];
+                p = over(v, p);
+            }
+        }
+        let a = p >> 24;
+        if a == 0 {
+            return;
+        }
+        let u = |c: u32| ((c * 255 + a / 2) / a).min(255);
+        let c = (u((p >> 16) & 255) << 16) | (u((p >> 8) & 255) << 8) | u(p & 255);
+        if !PALETTE.contains(&c) {
+            self.custom = c;
+            self.hsv = rgb_to_hsv(c);
+        }
+        self.color = c;
+        if self.tool == Tool::Eraser || self.tool == Tool::Select {
+            self.tool = Tool::Brush;
+        }
+    }
+
+    fn activate(&mut self, it: UiItem) {
+        match it {
+            UiItem::Tool(t) => self.set_tool(t),
+            UiItem::Size(i) => {
+                let p = if self.tool == Tool::Eraser { ERASER_PRESETS } else { BRUSH_PRESETS };
+                self.set_cur_size(p[i as usize]);
+            }
+            UiItem::Color(i) => {
+                self.color = PALETTE[i as usize];
+                if self.tool == Tool::Eraser || self.tool == Tool::Select {
+                    self.set_tool(Tool::Brush);
+                }
+            }
+            UiItem::Custom => {
+                self.popup = !self.popup;
+                self.color = self.custom;
+                self.hsv = rgb_to_hsv(self.custom);
+                if self.tool == Tool::Eraser || self.tool == Tool::Select {
+                    self.set_tool(Tool::Brush);
+                }
+            }
+            UiItem::Undo => self.undo(),
+            UiItem::Redo => self.redo(),
+            UiItem::Grid => {
+                self.grid = !self.grid;
+            }
+            UiItem::Help => self.help = !self.help,
+            UiItem::Settings => self.open_settings(),
+        }
+        self.invalidate();
+    }
+
+    pub fn set_tool(&mut self, t: Tool) {
+        if self.is_drawing() {
+            return;
+        }
+        if t != Tool::Select {
+            self.commit_floating();
+            self.sel = None;
+        }
+        self.tool = t;
+        self.invalidate();
+    }
+
+    // -------------------------------------------------------------- keyboard
+
+    fn on_key(&mut self, vk: u16, down: bool, sys: bool, lp: LPARAM) -> Out {
+        let repeat = (lp >> 30) & 1 == 1;
+        if !down {
+            if vk == VK_SPACE {
+                self.space = false;
+                self.apply_cursor();
+            }
+            if vk == VK_MENU || vk == VK_F10 {
+                return Out::Ret(0);
+            }
+            return if sys { Out::Def } else { Out::Ret(0) };
+        }
+        let ctrl = key_down(VK_CONTROL);
+        let shift = key_down(VK_SHIFT);
+        if sys && vk != VK_MENU && vk != VK_F10 {
+            return Out::Def; // Alt+F4 etc.
+        }
+        let ch = vk as u8 as char;
+        if ctrl {
+            match ch {
+                'Z' if shift => self.redo(),
+                'Z' => self.undo(),
+                'Y' => self.redo(),
+                'C' => return self.copy(false),
+                'X' => return self.copy(true),
+                'V' => return self.paste(),
+                'A' => self.select_all(),
+                'S' => return Out::Defer(Deferred::Save(shift), 0),
+                'O' => return Out::Defer(Deferred::Open, 0),
+                'N' => return Out::Defer(Deferred::New, 0),
+                '0' => self.set_zoom_center(1.0),
+                _ if vk == VK_OEM_COMMA => self.open_settings(),
+                _ => match vk {
+                    VK_OEM_PLUS | VK_ADD => self.zoom_at(1.25, self.w / 2, self.h / 2),
+                    VK_OEM_MINUS | VK_SUBTRACT => self.zoom_at(0.8, self.w / 2, self.h / 2),
+                    _ => {}
+                },
+            }
+            self.invalidate();
+            return Out::Ret(0);
+        }
+        match vk {
+            VK_SPACE => {
+                if !repeat {
+                    self.space = true;
+                    self.apply_cursor();
+                }
+            }
+            VK_OEM_PLUS => return self.evaluate_selection(),
+            VK_ESCAPE => {
+                self.toast = None;
+                if self.settings_open {
+                    self.settings_open = false;
+                } else if self.help {
+                    self.help = false;
+                } else if self.popup {
+                    self.popup = false;
+                } else if !self.is_drawing() {
+                    self.commit_floating();
+                    self.sel = None;
+                }
+            }
+            VK_RETURN => {
+                self.commit_floating();
+                self.sel = None;
+            }
+            VK_DELETE | VK_BACK => self.delete_selection(),
+            VK_F1 => self.help = !self.help,
+            VK_OEM_4 => self.step_size(-1),
+            VK_OEM_6 => self.step_size(1),
+            VK_HOME => {
+                self.zoom = 1.0;
+                self.ox = 0.0;
+                self.oy = 0.0;
+            }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                let (dx, dy) = match vk {
+                    VK_LEFT => (-1, 0),
+                    VK_RIGHT => (1, 0),
+                    VK_UP => (0, -1),
+                    _ => (0, 1),
+                };
+                if self.floating.is_some() || self.sel.is_some() {
+                    let step = if shift { 10 } else { 1 };
+                    self.nudge(dx * step, dy * step);
+                } else {
+                    let step = (if shift { 400.0 } else { 80.0 }) * self.scale() as f64;
+                    self.ox -= dx as f64 * step.round();
+                    self.oy -= dy as f64 * step.round();
+                }
+            }
+            _ => match ch {
+                'B' | 'P' => self.set_tool(Tool::Brush),
+                'E' => self.set_tool(Tool::Eraser),
+                'S' | 'V' | 'M' => self.set_tool(Tool::Select),
+                'L' => self.set_tool(Tool::Line),
+                'A' => self.set_tool(Tool::Arrow),
+                'R' => self.set_tool(Tool::Rect),
+                'O' | 'C' => self.set_tool(Tool::Ellipse),
+                'G' => self.grid = !self.grid,
+                'F' => self.fit_all(),
+                '1'..='9' | '0' => {
+                    let i = if ch == '0' { 9 } else { ch as usize - '1' as usize };
+                    self.activate(UiItem::Color(i as u8));
+                }
+                _ => return Out::Def,
+            },
+        }
+        self.invalidate();
+        Out::Ret(0)
+    }
+
+    // -------------------------------------------------------------- editing
+
+    fn commit(&mut self, txn: Txn) {
+        let tiles = self.canvas.commit_txn(txn);
+        if tiles.is_empty() {
+            return;
+        }
+        let bytes = snapshot_bytes(&tiles);
+        self.next_id += 1;
+        self.undo.push_back(UndoEntry { id: self.next_id, tiles, bytes });
+        self.undo_bytes += bytes;
+        for e in self.redo.drain(..) {
+            self.undo_bytes -= e.bytes;
+        }
+        while self.undo_bytes > UNDO_CAP && self.undo.len() > 1 {
+            let e = self.undo.pop_front().unwrap();
+            self.undo_bytes -= e.bytes;
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if self.is_drawing() {
+            return;
+        }
+        self.commit_floating();
+        self.sel = None;
+        if let Some(mut e) = self.undo.pop_back() {
+            self.undo_bytes -= e.bytes;
+            let r = self.canvas.swap_snapshots(&mut e.tiles);
+            e.bytes = snapshot_bytes(&e.tiles);
+            self.undo_bytes += e.bytes;
+            self.mark_world(r);
+            self.redo.push(e);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if self.is_drawing() {
+            return;
+        }
+        self.commit_floating();
+        self.sel = None;
+        if let Some(mut e) = self.redo.pop() {
+            self.undo_bytes -= e.bytes;
+            let r = self.canvas.swap_snapshots(&mut e.tiles);
+            e.bytes = snapshot_bytes(&e.tiles);
+            self.undo_bytes += e.bytes;
+            self.mark_world(r);
+            self.undo.push_back(e);
+        }
+    }
+
+    fn lift(&mut self, r: WRect, copy: bool) {
+        let buf = self.canvas.read_rect(r);
+        let mut txn = Txn::default();
+        if !copy {
+            self.canvas.clear_rect(&mut txn, r);
+        }
+        self.floating = Some(Floating { buf, rect: r, txn, mips: Vec::new() });
+        self.sel = None;
+        self.mark_world(r);
+    }
+
+    pub fn commit_floating(&mut self) {
+        if let Some(mut f) = self.floating.take() {
+            self.canvas.stamp(&mut f.txn, &f.buf, f.rect);
+            self.mark_world(f.rect);
+            self.commit(f.txn);
+        }
+    }
+
+    fn delete_selection(&mut self) {
+        if self.is_drawing() {
+            return;
+        }
+        if let Some(f) = self.floating.take() {
+            self.mark_world(f.rect);
+            self.commit(f.txn);
+        } else if let Some(r) = self.sel.take() {
+            let mut txn = Txn::default();
+            self.canvas.clear_rect(&mut txn, r);
+            self.mark_world(r);
+            self.commit(txn);
+        }
+    }
+
+    fn nudge(&mut self, dx: i32, dy: i32) {
+        if let Some(r) = self.sel {
+            self.lift(r, false);
+        }
+        if let Some(f) = &mut self.floating {
+            let old = f.rect;
+            f.rect = old.offset(dx, dy);
+            let d = old.union(&f.rect);
+            self.mark_world(d);
+        }
+    }
+
+    fn select_all(&mut self) {
+        if self.is_drawing() {
+            return;
+        }
+        self.commit_floating();
+        if let Some(b) = self.canvas.bounds() {
+            self.tool = Tool::Select;
+            self.sel = Some(b);
+        }
+    }
+
+    fn copy(&mut self, cut: bool) -> Out {
+        let res = if let Some(f) = &self.floating {
+            Some(platform::clipboard_set_image(self.hwnd, f.rect.w(), f.rect.h(), &f.buf))
+        } else if let Some(r) = self.sel {
+            let buf = self.canvas.read_rect(r);
+            Some(platform::clipboard_set_image(self.hwnd, r.w(), r.h(), &buf))
+        } else {
+            None
+        };
+        match res {
+            Some(Err(e)) => Out::Defer(Deferred::Message(e), 0),
+            Some(Ok(())) => {
+                if cut {
+                    self.delete_selection();
+                }
+                Out::Ret(0)
+            }
+            None => Out::Ret(0),
+        }
+    }
+
+    fn paste(&mut self) -> Out {
+        if self.is_drawing() {
+            return Out::Ret(0);
+        }
+        match platform::clipboard_get_image(self.hwnd) {
+            None => Out::Ret(0),
+            Some(Ok(img)) => {
+                let (mx, my) = self.mouse;
+                let at = if self.mouse_in && mx >= 0 && my >= 0 && mx < self.w && my < self.h && !self.over_ui(mx, my) {
+                    Some((mx, my))
+                } else {
+                    None
+                };
+                self.place_image(img, at);
+                Out::Ret(0)
+            }
+            Some(Err(e)) => Out::Defer(Deferred::Message(e), 0),
+        }
+    }
+
+    pub fn show_toast(&mut self, text: String, error: bool) {
+        self.toast = Some(Toast { text, error });
+        unsafe { SetTimer(self.hwnd, TOAST_TIMER, if error { 10_000 } else { 7_000 }, None) };
+        self.invalidate();
+    }
+
+    /// "=": send the selected handwriting to Claude (via the Claude Code CLI) and write the answer.
+    fn evaluate_selection(&mut self) -> Out {
+        if self.is_drawing() {
+            return Out::Ret(0);
+        }
+        let r = match (&self.floating, self.sel) {
+            (Some(f), _) => f.rect,
+            (None, Some(r)) => r,
+            (None, None) => {
+                self.show_toast("Select your handwriting first (S, then drag around it), then press =".into(), false);
+                return Out::Ret(0);
+            }
+        };
+        if (r.w() as i64) * (r.h() as i64) > 40_000_000 {
+            self.show_toast("That selection is too large to send. Select just the expression.".into(), true);
+            return Out::Ret(0);
+        }
+        let buf = match &self.floating {
+            Some(f) => f.buf.clone(),
+            None => self.canvas.read_rect(r),
+        };
+        if buf.iter().all(|&p| p == 0) {
+            self.show_toast("The selected area is empty.".into(), false);
+            return Out::Ret(0);
+        }
+        let png = match crate::ai::prepare_png(&buf, r.w(), r.h(), BG) {
+            Ok(p) => p,
+            Err(e) => {
+                self.show_toast(e, true);
+                return Out::Ret(0);
+            }
+        };
+        self.load_key_once();
+        let backend = if let Some(k) = &self.api_key {
+            crate::ai::Backend::ApiKey(k.clone())
+        } else if self.use_claude_code && crate::ai::find_claude().is_some() {
+            crate::ai::Backend::ClaudeCode
+        } else {
+            self.show_toast("Sign in to use AI: sign in with Claude or paste an API key in Settings.".into(), false);
+            self.open_settings();
+            return Out::Ret(0);
+        };
+        self.next_eval += 1;
+        let id = self.next_eval;
+        self.evals.push(PendingEval { id, rect: r, started: Instant::now() });
+        crate::ai::spawn(self.win(), id, png, backend);
+        unsafe { SetTimer(self.hwnd, SPIN_TIMER, 80, None) };
+        self.invalidate();
+        Out::Ret(0)
+    }
+
+    fn win(&self) -> crate::bg::Win {
+        self.hwnd as isize
+    }
+
+    /// Handle results that background threads finished.
+    fn receive_bg(&mut self) -> Out {
+        use crate::bg::Event;
+        let mut out = Out::Ret(0);
+        for ev in crate::bg::take() {
+            match ev {
+                Event::Eval(id, res) => {
+                    let Some(i) = self.evals.iter().position(|e| e.id == id) else { continue };
+                    let pe = self.evals.remove(i);
+                    match res {
+                        Ok(o) if self.is_drawing() => self.queued_answers.push((pe.rect, o)),
+                        Ok(o) => self.write_answer(pe.rect, o),
+                        Err(e) => self.show_toast(e, true),
+                    }
+                }
+                Event::Claude(st) => {
+                    self.claude = Some(st);
+                    self.claude_checking = false;
+                }
+                Event::Release(res, manual) => {
+                    self.update = match res {
+                        Ok(Some(r)) => UpdateState::Available(r),
+                        Ok(None) if manual => UpdateState::UpToDate,
+                        Ok(None) => UpdateState::Idle,
+                        Err(e) if manual => UpdateState::Failed(e),
+                        Err(_) => UpdateState::Idle,
+                    };
+                }
+                Event::UpdateReady(Ok(())) => match self.stash_session() {
+                    Ok(()) => match crate::update::restart() {
+                        Ok(()) => out = Out::Defer(Deferred::Exit, 0),
+                        Err(e) => {
+                            self.update = UpdateState::Failed(e.clone());
+                            self.show_toast(format!("Update installed; restart BetterPaint to use it. ({e})"), true);
+                        }
+                    },
+                    Err(e) => {
+                        self.update = UpdateState::Failed(e.clone());
+                        self.show_toast(format!("Update installed; restart BetterPaint to use it. ({e})"), true);
+                    }
+                },
+                Event::UpdateReady(Err(e)) => {
+                    self.update = UpdateState::Failed(e.clone());
+                    self.show_toast(e, true);
+                }
+                Event::KeyChecked(res) => {
+                    self.key_busy = false;
+                    match res.and_then(|k| crate::ai::save_api_key(&k).map(|_| k)) {
+                        Ok(k) => {
+                            self.api_key = Some(k);
+                            self.api_key_loaded = true;
+                            self.show_toast("API key saved. Select handwriting and press = to try it.".into(), false);
+                        }
+                        Err(e) => self.show_toast(e, true),
+                    }
+                }
+            }
+        }
+        if self.evals.is_empty() {
+            unsafe { KillTimer(self.hwnd, SPIN_TIMER) };
+        }
+        self.invalidate();
+        out
+    }
+
+    // -------------------------------------------------------------- settings, sign-in, updates
+
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.help = false;
+        self.popup = false;
+        self.load_key_once();
+        if !self.claude_checking {
+            self.claude_checking = true;
+            crate::bg::spawn(self.win(), || crate::bg::Event::Claude(crate::ai::claude_status()));
+        }
+        self.apply_cursor();
+        self.invalidate();
+    }
+
+    fn load_key_once(&mut self) {
+        if !self.api_key_loaded {
+            self.api_key = crate::ai::load_api_key();
+            self.api_key_loaded = true;
+        }
+    }
+
+    fn settings_action(&mut self, a: SAction) {
+        match a {
+            SAction::Close => self.settings_open = false,
+            SAction::ClaudeGet => platform::open_url("https://code.claude.com/docs/en/setup"),
+            SAction::ClaudeSignIn => {
+                self.claude_checking = true;
+                crate::ai::claude_login(self.win());
+            }
+            SAction::ClaudeToggle => self.use_claude_code = !self.use_claude_code,
+            SAction::PasteKey => match platform::clipboard_get_text(self.hwnd) {
+                Some(t) if !t.trim().is_empty() => {
+                    let k = t.trim().to_string();
+                    self.key_busy = true;
+                    crate::bg::spawn(self.win(), move || crate::bg::Event::KeyChecked(crate::ai::validate_api_key(&k).map(|_| k)));
+                }
+                _ => self.show_toast("Copy your API key first (console.anthropic.com > API keys), then click Paste.".into(), false),
+            },
+            SAction::RemoveKey => {
+                crate::ai::delete_api_key();
+                self.api_key = None;
+                self.show_toast("API key removed from this computer.".into(), false);
+            }
+            SAction::ToggleKeep => self.keep_canvas = !self.keep_canvas,
+            SAction::ToggleGrid => self.grid = !self.grid,
+            SAction::ToggleAutoUpdate => self.auto_update = !self.auto_update,
+            SAction::CheckUpdate => self.check_updates(true),
+            SAction::InstallUpdate => self.install_update(),
+            SAction::OpenGithub => platform::open_url(&crate::update::repo_url()),
+            SAction::OpenRelease => {
+                if let UpdateState::Available(r) = &self.update {
+                    let url = if r.page_url.is_empty() { crate::update::repo_url() } else { r.page_url.clone() };
+                    platform::open_url(&url);
+                }
+            }
+        }
+        self.save_settings();
+        self.invalidate();
+    }
+
+    pub fn check_updates(&mut self, manual: bool) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        crate::bg::spawn(self.win(), move || crate::bg::Event::Release(crate::update::check(), manual));
+    }
+
+    fn install_update(&mut self) {
+        let UpdateState::Available(rel) = self.update.clone() else { return };
+        self.update = UpdateState::Downloading;
+        self.invalidate();
+        crate::bg::spawn(self.win(), move || crate::bg::Event::UpdateReady(crate::update::download_and_swap(&rel)));
+    }
+
+    /// Startup work that must not delay the first frame.
+    pub fn start_background_tasks(&mut self) {
+        let check = self.auto_update && !crate::install::is_dev_build();
+        if check {
+            self.update = UpdateState::Checking;
+        }
+        let win = self.win();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            crate::update::cleanup_old_versions();
+            if check {
+                crate::bg::post(win, crate::bg::Event::Release(crate::update::check(), false));
+            }
+        });
+    }
+
+    /// Save the canvas so the next start can restore it.
+    pub fn stash_session(&mut self) -> Result<(), String> {
+        self.commit_floating();
+        crate::session::save(&self.canvas, self.ox, self.oy, self.zoom, self.file_path.as_ref())
+    }
+
+    fn restore_session(&mut self) {
+        let Some(s) = crate::session::load() else { return };
+        if self.has_content() {
+            return;
+        }
+        self.canvas = s.canvas;
+        self.ox = s.ox.round();
+        self.oy = s.oy.round();
+        self.zoom = s.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.file_path = s.file_path;
+        self.full_dirty = true;
+        self.invalidate();
+    }
+
+    /// Write Claude's answer on the canvas just after the evaluated area (one undoable step).
+    fn write_answer(&mut self, rect: WRect, o: crate::ai::EvalOut) {
+        if o.result.is_empty() {
+            let msg = if o.note.is_empty() { "Claude didn't find anything to evaluate there.".to_string() } else { o.note };
+            self.show_toast(msg, false);
+            return;
+        }
+        let text = crate::ai::answer_text(&o);
+        let h = rect.h();
+        let px = ((h as f32) * 0.5).clamp(22.0, 72.0) as i32;
+        let Some(img) = crate::ai::render_text(&text, px, ANSWER) else { return };
+        let gap = px * 2 / 5 + 4;
+        let x = rect.x1 + gap;
+        let y = if h <= 3 * px { rect.y0 + (h - img.h) / 2 } else { rect.y1 - img.h };
+        let dest = WRect::new(x, y, x + img.w, y + img.h);
+        let mut txn = Txn::default();
+        self.canvas.stamp(&mut txn, &img.px, dest);
+        self.mark_world(dest);
+        self.commit(txn);
+        let mut msg = format!("Claude read:  {}", o.expression);
+        if !o.note.is_empty() {
+            msg.push_str("   \u{b7}   ");
+            msg.push_str(&o.note);
+        }
+        self.show_toast(msg, false);
+    }
+
+    /// Insert an image as a floating selection (like Paint's paste).
+    pub fn place_image(&mut self, img: Image, at: Option<(i32, i32)>) {
+        if img.w <= 0 || img.h <= 0 {
+            return;
+        }
+        self.commit_floating();
+        self.sel = None;
+        self.tool = Tool::Select;
+        let lay = self.layout();
+        let m = (16.0 * self.scale()) as i32;
+        let top = (lay.panel.y + lay.panel.h) as i32 + m;
+        let (vx0, vy0) = (self.wxi(m), self.wyi(top));
+        let (vx1, vy1) = (self.wxi(self.w - m), self.wyi(self.h - m));
+        let (mut x, mut y) = match at {
+            Some((sx, sy)) => (self.wxi(sx), self.wyi(sy)),
+            None => (vx0, vy0),
+        };
+        x = x.min(vx1 - img.w).max(vx0);
+        y = y.min(vy1 - img.h).max(vy0);
+        let r = WRect::new(x, y, x + img.w, y + img.h);
+        self.floating = Some(Floating { buf: img.px, rect: r, txn: Txn::default(), mips: Vec::new() });
+        self.mark_world(r);
+        self.apply_cursor();
+    }
+
+    pub fn new_doc(&mut self) {
+        self.drag = Drag::None;
+        self.canvas = Canvas::default();
+        self.undo.clear();
+        self.redo.clear();
+        self.undo_bytes = 0;
+        self.saved_id = 0;
+        self.file_path = None;
+        self.floating = None;
+        self.sel = None;
+        self.zoom = 1.0;
+        self.ox = 0.0;
+        self.oy = 0.0;
+        self.full_dirty = true;
+        self.invalidate();
+    }
+
+    pub fn open_path(&mut self, path: PathBuf, as_document: bool) -> Result<(), String> {
+        let img = platform::load_image_file(&path)?;
+        if as_document || !self.has_content() {
+            self.new_doc();
+            let r = WRect::new(0, 0, img.w, img.h);
+            let mut txn = Txn::default();
+            self.canvas.stamp(&mut txn, &img.px, r);
+            self.file_path = Some(path);
+            self.fit_rect(r, 1.0);
+        } else {
+            self.place_image(img, None);
+        }
+        self.invalidate();
+        Ok(())
+    }
+
+    fn fit_rect(&mut self, r: WRect, max_zoom: f64) {
+        let s = self.scale() as f64;
+        let lay = self.layout();
+        let top = (lay.panel.y + lay.panel.h) as f64 + 16.0 * s;
+        let aw = (self.w as f64 - 48.0 * s).max(50.0);
+        let ah = (self.h as f64 - top - 24.0 * s).max(50.0);
+        let mut z = (aw / r.w() as f64).min(ah / r.h() as f64).min(max_zoom).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (z - 1.0).abs() < 0.03 {
+            z = 1.0;
+        }
+        self.zoom = z;
+        self.ox = (self.w as f64 / 2.0 - (r.x0 as f64 + r.w() as f64 / 2.0) * z).round();
+        self.oy = (top + ah / 2.0 - (r.y0 as f64 + r.h() as f64 / 2.0) * z).round();
+        self.invalidate();
+    }
+
+    fn fit_all(&mut self) {
+        let mut b = self.canvas.bounds().unwrap_or(WRect::EMPTY);
+        if let Some(f) = &self.floating {
+            b = b.union(&f.rect);
+        }
+        if b.is_empty() {
+            self.zoom = 1.0;
+            self.ox = 0.0;
+            self.oy = 0.0;
+            self.invalidate();
+        } else {
+            self.fit_rect(b, 2.0);
+        }
+    }
+
+    pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
+        self.commit_floating();
+        let b = self.canvas.bounds().ok_or_else(|| "The canvas is empty - nothing to save.".to_string())?;
+        let px = self.canvas.read_rect(b);
+        platform::save_png(path, b.w(), b.h(), &px)?;
+        self.file_path = Some(path.to_path_buf());
+        self.saved_id = self.top_id();
+        self.invalidate();
+        Ok(())
+    }
+
+    pub fn save_settings(&self) {
+        let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        let ok = unsafe { GetWindowPlacement(self.hwnd, &mut wp) } != 0;
+        let r = wp.rcNormalPosition;
+        Settings {
+            rect: if ok { Some((r.left, r.top, r.right, r.bottom)) } else { None },
+            maximized: ok && (wp.showCmd as i32 == SW_SHOWMAXIMIZED || (wp.flags & WPF_RESTORETOMAXIMIZED) != 0),
+            color: self.color,
+            custom: self.custom,
+            brush: self.brush,
+            eraser: self.eraser,
+            grid: self.grid,
+            keep_canvas: self.keep_canvas,
+            auto_update: self.auto_update,
+            use_claude_code: self.use_claude_code,
+            install_prompt: self.install_prompt,
+        }
+        .save();
+    }
+}

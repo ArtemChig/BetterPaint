@@ -1,0 +1,657 @@
+//! Clipboard, files, dialogs and settings (Win32).
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL,
+};
+
+const CF_DIB: u32 = 8;
+const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Premultiplied ARGB image.
+pub struct Image {
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u32>,
+}
+
+#[inline]
+fn premul(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    if a == 255 {
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    } else if a == 0 {
+        0
+    } else {
+        let m = |c: u32| (c * a + 127) / 255;
+        (a << 24) | (m(r) << 16) | (m(g) << 8) | m(b)
+    }
+}
+
+/// Premultiplied ARGB -> straight RGBA bytes.
+pub fn to_rgba(px: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(px.len() * 4);
+    for &p in px {
+        let a = p >> 24;
+        let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
+        } else {
+            let u = |c: u32| ((c * 255 + a / 2) / a).min(255) as u8;
+            out.extend_from_slice(&[u(r), u(g), u(b), a as u8]);
+        }
+    }
+    out
+}
+
+pub fn from_rgba(w: u32, h: u32, rgba: &[u8]) -> Image {
+    let px = rgba.chunks_exact(4).map(|c| premul(c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32)).collect();
+    Image { w: w as i32, h: h as i32, px }
+}
+
+pub fn decode_bytes(bytes: &[u8]) -> Result<Image, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("Could not read the image: {e}"))?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Ok(from_rgba(w, h, img.as_raw()))
+}
+
+pub fn load_image_file(path: &Path) -> Result<Image, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    decode_bytes(&bytes)
+}
+
+pub fn encode_png(w: i32, h: i32, px: &[u32], fast: bool) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let rgba = to_rgba(px);
+    let mut out = Vec::new();
+    let comp = if fast { CompressionType::Fast } else { CompressionType::Default };
+    PngEncoder::new_with_quality(&mut out, comp, FilterType::Adaptive)
+        .write_image(&rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("PNG encoding failed: {e}"))?;
+    Ok(out)
+}
+
+pub fn save_png(path: &Path, w: i32, h: i32, px: &[u32]) -> Result<(), String> {
+    let data = encode_png(w, h, px, false)?;
+    std::fs::write(path, data).map_err(|e| format!("Could not save {}: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------- clipboard
+
+unsafe fn open_clipboard(hwnd: HWND) -> bool {
+    for _ in 0..20 {
+        if OpenClipboard(hwnd) != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
+unsafe fn clip_bytes(fmt: u32) -> Option<Vec<u8>> {
+    let h = GetClipboardData(fmt);
+    if h.is_null() {
+        return None;
+    }
+    let p = GlobalLock(h) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let n = GlobalSize(h);
+    let v = std::slice::from_raw_parts(p, n).to_vec();
+    GlobalUnlock(h);
+    Some(v)
+}
+
+unsafe fn drop_files(h: HDROP) -> Vec<PathBuf> {
+    let count = DragQueryFileW(h, 0xFFFF_FFFF, null_mut(), 0);
+    let mut out = Vec::new();
+    for i in 0..count {
+        let len = DragQueryFileW(h, i, null_mut(), 0);
+        let mut buf = vec![0u16; len as usize + 1];
+        DragQueryFileW(h, i, buf.as_mut_ptr(), buf.len() as u32);
+        buf.truncate(len as usize);
+        out.push(PathBuf::from(OsString::from_wide(&buf)));
+    }
+    out
+}
+
+/// Paths from a WM_DROPFILES handle.
+pub fn dropped_files(h: HDROP) -> Vec<PathBuf> {
+    unsafe { drop_files(h) }
+}
+
+fn is_image_path(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "jfif")
+    )
+}
+
+pub fn first_image(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths.iter().find(|p| is_image_path(p)).cloned()
+}
+
+/// Read an image from the clipboard. None = no image there.
+pub fn clipboard_get_image(hwnd: HWND) -> Option<Result<Image, String>> {
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return Some(Err("The clipboard is busy. Try again.".into()));
+        }
+        let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let mut png = None;
+        let mut dib = None;
+        let mut files = Vec::new();
+        if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0 {
+            png = clip_bytes(png_fmt);
+        }
+        if png.is_none() && IsClipboardFormatAvailable(CF_DIBV5) != 0 {
+            dib = clip_bytes(CF_DIBV5);
+        }
+        if png.is_none() && dib.is_none() && IsClipboardFormatAvailable(CF_DIB) != 0 {
+            dib = clip_bytes(CF_DIB);
+        }
+        if png.is_none() && dib.is_none() && IsClipboardFormatAvailable(CF_HDROP) != 0 {
+            let h = GetClipboardData(CF_HDROP);
+            if !h.is_null() {
+                files = drop_files(h as HDROP);
+            }
+        }
+        CloseClipboard();
+        if let Some(b) = png {
+            match decode_bytes(&b) {
+                Ok(img) => return Some(Ok(img)),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        if let Some(b) = dib {
+            return Some(decode_dib(&b));
+        }
+        first_image(&files).map(|p| load_image_file(&p))
+    }
+}
+
+fn rd_u16(b: &[u8], o: usize) -> u32 {
+    u16::from_le_bytes([b[o], b[o + 1]]) as u32
+}
+fn rd_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+fn decode_dib(b: &[u8]) -> Result<Image, String> {
+    if b.len() < 40 {
+        return Err("Unsupported clipboard image".into());
+    }
+    let hs = rd_u32(b, 0) as usize;
+    let w = rd_u32(b, 4) as i32;
+    let h = rd_u32(b, 8) as i32;
+    let bpp = rd_u16(b, 14);
+    let comp = rd_u32(b, 16);
+    let clr_used = rd_u32(b, 32) as usize;
+    if w <= 0 || h == 0 || hs < 40 || hs > b.len() {
+        return Err("Unsupported clipboard image".into());
+    }
+    let std_masks = |o: usize| b.len() >= o + 12 && rd_u32(b, o) == 0x00FF_0000 && rd_u32(b, o + 4) == 0xFF00 && rd_u32(b, o + 8) == 0xFF;
+    let simple = match (bpp, comp) {
+        (24, 0) | (32, 0) => true,
+        (32, 3) => std_masks(if hs >= 52 { 40 } else { hs }),
+        _ => false,
+    };
+    if simple {
+        let aw = w as usize;
+        let ah = h.unsigned_abs() as usize;
+        let stride = (aw * bpp as usize).div_ceil(32) * 4;
+        let off = hs + if comp == 3 && hs == 40 { 12 } else { 0 } + clr_used * 4;
+        if b.len() < off + stride * ah {
+            return Err("Clipboard image is truncated".into());
+        }
+        let use_alpha = bpp == 32 && hs >= 108 && rd_u32(b, 52) == 0xFF00_0000;
+        let mut px = vec![0u32; aw * ah];
+        let mut any_alpha = false;
+        for row in 0..ah {
+            let src_row = if h < 0 { row } else { ah - 1 - row };
+            let s = &b[off + src_row * stride..];
+            for x in 0..aw {
+                let (bl, g, r, a) = if bpp == 32 {
+                    let o = x * 4;
+                    (s[o] as u32, s[o + 1] as u32, s[o + 2] as u32, s[o + 3] as u32)
+                } else {
+                    let o = x * 3;
+                    (s[o] as u32, s[o + 1] as u32, s[o + 2] as u32, 255)
+                };
+                if a != 0 {
+                    any_alpha = true;
+                }
+                px[row * aw + x] = if use_alpha { premul(r, g, bl, a) } else { 0xFF00_0000 | (r << 16) | (g << 8) | bl };
+            }
+        }
+        if use_alpha && !any_alpha {
+            // Alpha channel present but unused: treat as opaque.
+            for row in 0..ah {
+                let src_row = if h < 0 { row } else { ah - 1 - row };
+                let s = &b[off + src_row * stride..];
+                for x in 0..aw {
+                    let o = x * 4;
+                    px[row * aw + x] = 0xFF00_0000 | ((s[o + 2] as u32) << 16) | ((s[o + 1] as u32) << 8) | s[o] as u32;
+                }
+            }
+        }
+        return Ok(Image { w, h: ah as i32, px });
+    }
+    // Anything unusual: wrap in a BMP file header and let the image crate decode it.
+    let palette = if clr_used > 0 { clr_used } else if bpp <= 8 { 1usize << bpp } else { 0 };
+    let off = 14 + hs + if comp == 3 && hs == 40 { 12 } else { 0 } + palette * 4;
+    let mut file = Vec::with_capacity(14 + b.len());
+    file.extend_from_slice(b"BM");
+    file.extend_from_slice(&((14 + b.len()) as u32).to_le_bytes());
+    file.extend_from_slice(&[0, 0, 0, 0]);
+    file.extend_from_slice(&(off as u32).to_le_bytes());
+    file.extend_from_slice(b);
+    let img = image::load_from_memory_with_format(&file, image::ImageFormat::Bmp)
+        .map_err(|e| format!("Unsupported clipboard image: {e}"))?
+        .into_rgba8();
+    let (iw, ih) = img.dimensions();
+    let mut im = from_rgba(iw, ih, img.as_raw());
+    if im.px.iter().all(|&p| p >> 24 == 0) {
+        for (p, c) in im.px.iter_mut().zip(img.as_raw().chunks_exact(4)) {
+            *p = 0xFF00_0000 | ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
+        }
+    }
+    Ok(im)
+}
+
+fn build_dibv5(w: i32, h: i32, rgba: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(124 + rgba.len());
+    let put = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+    put(&mut v, 124);
+    put(&mut v, w as u32);
+    put(&mut v, h as u32); // bottom-up
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&32u16.to_le_bytes());
+    put(&mut v, 3); // BI_BITFIELDS
+    put(&mut v, (w * h * 4) as u32);
+    put(&mut v, 3780);
+    put(&mut v, 3780);
+    put(&mut v, 0);
+    put(&mut v, 0);
+    put(&mut v, 0x00FF_0000);
+    put(&mut v, 0x0000_FF00);
+    put(&mut v, 0x0000_00FF);
+    put(&mut v, 0xFF00_0000);
+    put(&mut v, 0x7352_4742); // LCS_sRGB
+    v.extend_from_slice(&[0u8; 36 + 12]); // endpoints + gamma
+    put(&mut v, 4); // LCS_GM_IMAGES
+    put(&mut v, 0);
+    put(&mut v, 0);
+    put(&mut v, 0);
+    let wu = w as usize;
+    for row in (0..h as usize).rev() {
+        for x in 0..wu {
+            let o = (row * wu + x) * 4;
+            v.extend_from_slice(&[rgba[o + 2], rgba[o + 1], rgba[o], rgba[o + 3]]);
+        }
+    }
+    v
+}
+
+unsafe fn set_clip(fmt: u32, data: &[u8]) -> bool {
+    let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+    if h.is_null() {
+        return false;
+    }
+    let p = GlobalLock(h) as *mut u8;
+    if p.is_null() {
+        GlobalFree(h);
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+    GlobalUnlock(h);
+    if SetClipboardData(fmt, h as HANDLE).is_null() {
+        GlobalFree(h);
+        return false;
+    }
+    true
+}
+
+/// Plain text on the clipboard, if any.
+pub fn clipboard_get_text(hwnd: HWND) -> Option<String> {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || !open_clipboard(hwnd) {
+            return None;
+        }
+        let bytes = clip_bytes(CF_UNICODETEXT);
+        CloseClipboard();
+        let b = bytes?;
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let op = wide("open");
+    let u = wide(url);
+    unsafe {
+        ShellExecuteW(null_mut(), op.as_ptr(), u.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+pub fn clipboard_set_image(hwnd: HWND, w: i32, h: i32, px: &[u32]) -> Result<(), String> {
+    if w <= 0 || h <= 0 {
+        return Ok(());
+    }
+    let png = encode_png(w, h, px, true)?;
+    let dib = build_dibv5(w, h, &to_rgba(px));
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return Err("The clipboard is busy. Try again.".into());
+        }
+        EmptyClipboard();
+        let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        let ok1 = png_fmt != 0 && set_clip(png_fmt, &png);
+        let ok2 = set_clip(CF_DIBV5, &dib);
+        CloseClipboard();
+        if ok1 || ok2 {
+            Ok(())
+        } else {
+            Err("Could not copy to the clipboard.".into())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- dialogs
+
+fn filter(parts: &[&str]) -> Vec<u16> {
+    let mut v = Vec::new();
+    for p in parts {
+        v.extend(p.encode_utf16());
+        v.push(0);
+    }
+    v.push(0);
+    v
+}
+
+pub fn save_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    for (i, c) in suggested.encode_utf16().take(1000).enumerate() {
+        buf[i] = c;
+    }
+    let flt = filter(&["PNG image (*.png)", "*.png"]);
+    let ext = wide("png");
+    let title = wide("Save as PNG");
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = flt.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrDefExt = ext.as_ptr();
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+        if GetSaveFileNameW(&mut ofn) == 0 {
+            return None;
+        }
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    let flt = filter(&[
+        "Images (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)",
+        "*.png;*.jpg;*.jpeg;*.jfif;*.bmp;*.gif;*.webp",
+        "All files (*.*)",
+        "*.*",
+    ]);
+    let title = wide("Open image");
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = flt.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return None;
+        }
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+pub enum Answer {
+    Yes,
+    No,
+    Cancel,
+}
+
+pub fn ask_save(hwnd: HWND, name: &str) -> Answer {
+    let text = wide(&format!("Do you want to save changes to {name}?"));
+    let cap = wide("BetterPaint");
+    let r = unsafe { MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_YESNOCANCEL | MB_ICONWARNING) };
+    match r {
+        IDYES => Answer::Yes,
+        IDNO => Answer::No,
+        _ => Answer::Cancel,
+    }
+}
+
+pub fn ask_yes_no_cancel(hwnd: HWND, msg: &str) -> Answer {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION;
+    let text = wide(msg);
+    let cap = wide("BetterPaint");
+    match unsafe { MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) } {
+        IDYES => Answer::Yes,
+        IDNO => Answer::No,
+        _ => Answer::Cancel,
+    }
+}
+
+pub fn confirm(hwnd: HWND, msg: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONQUESTION, MB_OKCANCEL};
+    let text = wide(msg);
+    let cap = wide("BetterPaint");
+    unsafe { MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_OKCANCEL | MB_ICONQUESTION) == 1 }
+}
+
+pub fn error_box(hwnd: HWND, msg: &str) {
+    let text = wide(msg);
+    let cap = wide("BetterPaint");
+    unsafe {
+        MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+pub fn info_box(hwnd: HWND, msg: &str) {
+    let text = wide(msg);
+    let cap = wide("BetterPaint");
+    unsafe {
+        MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub rect: Option<(i32, i32, i32, i32)>,
+    pub maximized: bool,
+    pub color: u32,
+    pub custom: u32,
+    pub brush: f32,
+    pub eraser: f32,
+    pub grid: bool,
+    /// Keep the canvas when closing (restored next time) instead of asking to save.
+    pub keep_canvas: bool,
+    /// Check GitHub for a newer version at startup.
+    pub auto_update: bool,
+    /// Allow evaluations through the Claude Code CLI (the user's Claude subscription).
+    pub use_claude_code: bool,
+    /// Offer to install when run from a download.
+    pub install_prompt: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            rect: None,
+            maximized: false,
+            color: 0xFFFFFF,
+            custom: 0xFF8A3D,
+            brush: 3.0,
+            eraser: 24.0,
+            grid: false,
+            keep_canvas: true,
+            auto_update: true,
+            use_claude_code: true,
+            install_prompt: true,
+        }
+    }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("BetterPaint").join("settings.txt"))
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        let mut s = Settings::default();
+        let Some(p) = settings_path() else { return s };
+        let Ok(text) = std::fs::read_to_string(p) else { return s };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "rect" => {
+                    let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if n.len() == 4 && n[2] > n[0] + 100 && n[3] > n[1] + 100 {
+                        s.rect = Some((n[0], n[1], n[2], n[3]));
+                    }
+                }
+                "maximized" => s.maximized = v == "1",
+                "color" => s.color = u32::from_str_radix(v, 16).unwrap_or(s.color) & 0xFF_FFFF,
+                "custom" => s.custom = u32::from_str_radix(v, 16).unwrap_or(s.custom) & 0xFF_FFFF,
+                "brush" => s.brush = v.parse::<f32>().unwrap_or(s.brush).clamp(1.0, 256.0),
+                "eraser" => s.eraser = v.parse::<f32>().unwrap_or(s.eraser).clamp(1.0, 512.0),
+                "grid" => s.grid = v == "1",
+                "keep_canvas" => s.keep_canvas = v == "1",
+                "auto_update" => s.auto_update = v == "1",
+                "use_claude_code" => s.use_claude_code = v == "1",
+                "install_prompt" => s.install_prompt = v == "1",
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let Some(p) = settings_path() else { return };
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let mut t = String::new();
+        if let Some((a, b, c, d)) = self.rect {
+            t += &format!("rect={a},{b},{c},{d}\n");
+        }
+        t += &format!(
+            "maximized={}\ncolor={:06X}\ncustom={:06X}\nbrush={}\neraser={}\ngrid={}\nkeep_canvas={}\nauto_update={}\nuse_claude_code={}\ninstall_prompt={}\n",
+            self.maximized as u8,
+            self.color,
+            self.custom,
+            self.brush,
+            self.eraser,
+            self.grid as u8,
+            self.keep_canvas as u8,
+            self.auto_update as u8,
+            self.use_claude_code as u8,
+            self.install_prompt as u8
+        );
+        let _ = std::fs::write(p, t);
+    }
+}
+
+/// A Photoshop-style brush cursor: a 1px white circle outline of radius `r` (screen px) with a
+/// soft dark halo so it stays visible on any background. Hotspot at the center.
+pub fn ring_cursor(r: f32) -> windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    let r = r.max(3.0);
+    let size = ((r + 3.0).ceil() as i32) * 2 + 1;
+    let hot = size / 2;
+    let c = hot as f32 + 0.5;
+    unsafe {
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits = null_mut();
+        let color = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if color.is_null() || bits.is_null() {
+            return null_mut();
+        }
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+                let e = ((dx * dx + dy * dy).sqrt() - r).abs();
+                let w = (1.0 - e).clamp(0.0, 1.0); // 1px white line
+                let k = (2.0 - e).clamp(0.0, 1.0) * 0.6; // 3px dark halo
+                let a = w + k * (1.0 - w);
+                px[(y * size + x) as usize] = if a > 0.0 {
+                    let lum = ((255.0 * w / a).round() as u32).min(255);
+                    (((a * 255.0).round() as u32) << 24) | (lum << 16) | (lum << 8) | lum
+                } else {
+                    0
+                };
+            }
+        }
+        let stride = ((size + 15) / 16 * 2) as usize;
+        let mask_bits = vec![0u8; stride * size as usize];
+        let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr() as *const _);
+        let info = ICONINFO { fIcon: 0, xHotspot: hot as u32, yHotspot: hot as u32, hbmMask: mask, hbmColor: color };
+        let cur = CreateIconIndirect(&info);
+        DeleteObject(color);
+        DeleteObject(mask);
+        cur
+    }
+}
+
+pub fn file_name(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into())
+}

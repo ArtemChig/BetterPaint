@@ -1,0 +1,1029 @@
+//! Toolbar layout, hit testing and overlay drawing.
+
+use std::hash::{Hash, Hasher};
+
+use windows_sys::Win32::Foundation::SIZE;
+use windows_sys::Win32::Graphics::Gdi::{
+    GdiFlush, GetTextExtentPoint32W, IntersectClipRect, RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, TextOutW, HFONT,
+    TRANSPARENT,
+};
+
+use crate::app::*;
+use crate::gfx::*;
+
+/// Clickable things on the Settings screen.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SAction {
+    Close,
+    ClaudeGet,
+    ClaudeSignIn,
+    ClaudeToggle,
+    PasteKey,
+    RemoveKey,
+    ToggleKeep,
+    ToggleGrid,
+    ToggleAutoUpdate,
+    CheckUpdate,
+    InstallUpdate,
+    OpenRelease,
+    OpenGithub,
+}
+
+pub enum SItem {
+    Text { x: f32, y: f32, text: String, font: u8, color: u32 },
+    Button { act: SAction, rect: FRect, text: String, primary: bool },
+    Toggle { act: SAction, rect: FRect, on: bool },
+    Line { x0: f32, x1: f32, y: f32 },
+}
+
+pub struct SLayout {
+    pub panel: FRect,
+    pub items: Vec<SItem>,
+    pub hits: Vec<(SAction, FRect)>,
+}
+
+/// What the "update" area shows.
+#[derive(Clone, Debug)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::update::Release),
+    Downloading,
+    Failed(String),
+}
+
+pub struct Layout {
+    pub us: f32,
+    pub panel: FRect,
+    pub items: Vec<(UiItem, FRect)>,
+    pub seps: Vec<f32>,
+    pub label: FRect,
+}
+
+fn hsh<T: Hash>(t: T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+
+fn colorref(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+const EVAL_TEXT: &str = "Asking Claude\u{2026}";
+
+const HELP: [(&str, &str); 19] = [
+    ("=", "With an area selected: Claude reads the handwriting and writes the answer"),
+    ("Ctrl+,", "Settings: sign in to AI, preferences, updates"),
+    ("B", "Brush"),
+    ("E", "Eraser   \u{b7}   right-drag erases with any drawing tool"),
+    ("S", "Select   \u{b7}   drag inside to move, Ctrl+drag to duplicate"),
+    ("L  A  R  O", "Line, Arrow, Rectangle, Ellipse   \u{b7}   hold Shift to snap"),
+    ("1 \u{2026} 0", "Palette colors   \u{b7}   Alt+click picks a color from the canvas"),
+    ("[   ]", "Smaller / bigger brush   \u{b7}   or Alt + mouse wheel"),
+    ("Wheel", "Scroll   \u{b7}   Shift+wheel scrolls sideways"),
+    ("Ctrl+wheel", "Zoom at the cursor   \u{b7}   Ctrl+0 = 100%   \u{b7}   F = fit everything"),
+    ("Middle-drag", "Pan   \u{b7}   or hold Space and drag"),
+    ("Ctrl+V", "Paste an image (screenshots, copied images, image files)"),
+    ("Ctrl+C / X", "Copy / cut the selection   \u{b7}   Ctrl+A selects everything"),
+    ("Delete", "Delete the selection   \u{b7}   Enter or Esc drops it in place"),
+    ("Arrows", "Nudge the selection (Shift = 10 px)"),
+    ("Ctrl+Z / Y", "Undo / redo"),
+    ("Ctrl+S", "Save as PNG with transparency   \u{b7}   Ctrl+Shift+S = save as"),
+    ("Ctrl+O / N", "Open or insert an image   \u{b7}   new canvas"),
+    ("G", "Toggle the grid"),
+];
+
+const HINT: &str = "Draw anywhere   \u{b7}   Ctrl+V pastes an image   \u{b7}   F1 shows all shortcuts";
+
+impl App {
+    pub fn layout(&self) -> Layout {
+        const PAD: f32 = 6.0;
+        const BTN: f32 = 32.0;
+        const GAP: f32 = 2.0;
+        const SEP: f32 = 15.0;
+        const SW: f32 = 26.0;
+        const LBL: f32 = 44.0;
+        let mut items: Vec<(UiItem, f32, f32)> = Vec::with_capacity(32);
+        let mut seps = Vec::new();
+        let mut x = PAD;
+        for t in TOOLS {
+            items.push((UiItem::Tool(t), x, BTN));
+            x += BTN + GAP;
+        }
+        x += SEP - GAP;
+        seps.push(x - SEP / 2.0);
+        for i in 0..4u8 {
+            items.push((UiItem::Size(i), x, BTN));
+            x += BTN + GAP;
+        }
+        let label_x = x + 2.0;
+        x = label_x + LBL;
+        x += SEP;
+        seps.push(x - SEP / 2.0);
+        for i in 0..PALETTE.len() as u8 {
+            items.push((UiItem::Color(i), x, SW));
+            x += SW;
+        }
+        items.push((UiItem::Custom, x, SW));
+        x += SW;
+        x += SEP;
+        seps.push(x - SEP / 2.0);
+        for it in [UiItem::Undo, UiItem::Redo, UiItem::Grid, UiItem::Help, UiItem::Settings] {
+            items.push((it, x, BTN));
+            x += BTN + GAP;
+        }
+        let total = x - GAP + PAD;
+        let s = self.scale();
+        let us = s.min((self.w as f32 - 16.0) / total).max(0.45);
+        let pw = (total * us).round();
+        let px = ((self.w as f32 - pw) / 2.0).round();
+        let py = (8.0 * us).round();
+        let ph = ((BTN + 2.0 * PAD) * us).round();
+        let by = (py + PAD * us).round();
+        let bh = (BTN * us).round();
+        let items = items
+            .into_iter()
+            .map(|(it, lx, lw)| {
+                let x0 = (px + lx * us).round();
+                let x1 = (px + (lx + lw) * us).round();
+                (it, FRect::new(x0, by, x1 - x0, bh))
+            })
+            .collect();
+        Layout {
+            us,
+            panel: FRect::new(px, py, pw, ph),
+            items,
+            seps: seps.into_iter().map(|s| (px + s * us).round()).collect(),
+            label: FRect::new(px + label_x * us, by, LBL * us, bh),
+        }
+    }
+
+    pub fn hit_ui(&self, x: i32, y: i32) -> Option<UiItem> {
+        let lay = self.layout();
+        if !lay.panel.contains(x, y) {
+            return None;
+        }
+        lay.items.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i)
+    }
+
+    pub fn over_ui(&self, x: i32, y: i32) -> bool {
+        let lay = self.layout();
+        lay.panel.contains(x, y)
+            || self.zoom_rect().contains(x, y)
+            || self.update_pill().is_some_and(|(r, _)| r.contains(x, y))
+            || (self.popup && self.popup_rects().0.contains(x, y))
+            || (self.help && self.help_rect(&lay).contains(x, y))
+    }
+
+    /// Small "Update to vX" button at the top right, when a newer release exists.
+    pub fn update_pill(&self) -> Option<(FRect, String)> {
+        let text = match &self.update {
+            UpdateState::Available(r) => format!("\u{2191}  Update to v{}", r.version),
+            UpdateState::Downloading => "Updating\u{2026}".to_string(),
+            _ => return None,
+        };
+        let lay = self.layout();
+        let us = lay.us;
+        let (tw, th) = self.text_size(&text, self.fonts.bold);
+        let w = (tw as f32 + 28.0 * us).round();
+        let h = (th as f32 + 12.0 * us).round();
+        let mut x = (self.w as f32 - 12.0 * us - w).round();
+        let mut y = (lay.panel.cy() - h / 2.0).round();
+        if x < lay.panel.x + lay.panel.w + 8.0 * us {
+            x = (self.w as f32 - 12.0 * us - w).round();
+            y = (lay.panel.y + lay.panel.h + 8.0 * us).round();
+        }
+        Some((FRect::new(x, y, w, h), text))
+    }
+
+    fn fit_text(&self, s: &str, maxw: f32, font: HFONT) -> String {
+        let mut s = s.to_string();
+        let mut tw = self.text_size(&s, font).0 as f32;
+        for _ in 0..8 {
+            if tw <= maxw || s.chars().count() <= 2 {
+                break;
+            }
+            let n = s.chars().count();
+            let keep = ((n as f32 * maxw / tw) as usize).saturating_sub(2).max(1);
+            s = s.chars().take(keep).collect::<String>() + "\u{2026}";
+            tw = self.text_size(&s, font).0 as f32;
+        }
+        s
+    }
+
+    /// Layout of the Settings screen (computed on demand; also used for hit testing).
+    pub fn settings_layout(&self) -> SLayout {
+        let lay = self.layout();
+        let us = lay.us;
+        let w = (620.0 * us).min(self.w as f32 - 24.0).round();
+        let pad = 28.0 * us;
+        let (x0, x1) = (pad, w - pad);
+        let mut items: Vec<SItem> = Vec::new();
+        let mut hits: Vec<(SAction, FRect)> = Vec::new();
+        let bh = (30.0 * us).round();
+        let button = |items: &mut Vec<SItem>, hits: &mut Vec<(SAction, FRect)>, right: f32, cy: f32, act: SAction, text: &str, primary: bool| -> f32 {
+            let tw = self.text_size(text, self.fonts.normal).0 as f32;
+            let bw = (tw + 28.0 * us).round();
+            let r = FRect::new((right - bw).round(), (cy - bh / 2.0).round(), bw, bh);
+            items.push(SItem::Button { act, rect: r, text: text.to_string(), primary });
+            hits.push((act, r));
+            r.x - 8.0 * us
+        };
+        let mut y = 22.0 * us;
+        items.push(SItem::Text { x: x0, y, text: "Settings".into(), font: 2, color: TEXT });
+        let close = FRect::new(w - 50.0 * us, 14.0 * us, 34.0 * us, 34.0 * us);
+        items.push(SItem::Button { act: SAction::Close, rect: close, text: "\u{2715}".into(), primary: false });
+        hits.push((SAction::Close, close));
+        y += 52.0 * us;
+
+        // ---- AI
+        items.push(SItem::Text { x: x0, y, text: "AI  \u{b7}  select handwriting, press = and Claude writes the answer".into(), font: 1, color: 0x8FB0FF });
+        y += 32.0 * us;
+        let row = |items: &mut Vec<SItem>, hits: &mut Vec<(SAction, FRect)>, y: f32, label: &str, status: &str, buttons: &[(SAction, &str, bool)]| {
+            let cy = y + 20.0 * us;
+            let mut right = x1;
+            for &(act, text, primary) in buttons.iter().rev() {
+                right = button(items, hits, right, cy, act, text, primary);
+            }
+            items.push(SItem::Text { x: x0, y, text: label.to_string(), font: 1, color: TEXT });
+            let st = self.fit_text(status, right - x0 - 8.0 * us, self.fonts.normal);
+            items.push(SItem::Text { x: x0, y: y + 21.0 * us, text: st, font: 0, color: TEXT_DIM });
+        };
+        let plan = |c: &crate::ai::ClaudeStatus| {
+            let p = if c.plan.is_empty() { c.method.clone() } else { c.plan.clone() };
+            let mut ch = p.chars();
+            ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default()
+        };
+        let (cstatus, cbtn): (String, Vec<(SAction, &str, bool)>) = match &self.claude {
+            _ if self.claude_checking => ("Checking\u{2026}".into(), vec![]),
+            None => ("Checking\u{2026}".into(), vec![]),
+            Some(c) if !c.installed => {
+                ("Uses your Claude Pro/Max plan through Claude Code (not installed).".into(), vec![(SAction::ClaudeGet, "Get Claude Code", false)])
+            }
+            Some(c) if !c.logged_in => ("Claude Code is installed but not signed in.".into(), vec![(SAction::ClaudeSignIn, "Sign in with Claude", true)]),
+            Some(c) if !self.use_claude_code => (format!("Signed in ({} plan) \u{b7} turned off in BetterPaint", plan(c)), vec![(SAction::ClaudeToggle, "Turn on", false)]),
+            Some(c) => {
+                let who = if c.email.is_empty() { String::new() } else { format!(" \u{b7} {}", c.email) };
+                (format!("Signed in \u{b7} {} plan{who}", plan(c)), vec![(SAction::ClaudeToggle, "Turn off", false)])
+            }
+        };
+        row(&mut items, &mut hits, y, "Claude subscription", &cstatus, &cbtn);
+        y += 60.0 * us;
+        let (kstatus, kbtn): (String, Vec<(SAction, &str, bool)>) = if self.key_busy {
+            ("Checking the key\u{2026}".into(), vec![])
+        } else if let Some(k) = &self.api_key {
+            (format!("{} \u{b7} used for evaluations", crate::ai::mask_key(k)), vec![(SAction::PasteKey, "Replace", false), (SAction::RemoveKey, "Remove", false)])
+        } else {
+            ("Optional: copy a key from console.anthropic.com, then paste it here.".into(), vec![(SAction::PasteKey, "Paste API key", false)])
+        };
+        row(&mut items, &mut hits, y, "Anthropic API key", &kstatus, &kbtn);
+        y += 58.0 * us;
+        let note = self.fit_text(
+            "Uses the API key if one is saved, otherwise your Claude subscription. Keys are stored encrypted.",
+            x1 - x0,
+            self.fonts.normal,
+        );
+        items.push(SItem::Text { x: x0, y, text: note, font: 0, color: 0x6B7078 });
+        y += 34.0 * us;
+        items.push(SItem::Line { x0, x1, y });
+        y += 18.0 * us;
+
+        // ---- General
+        items.push(SItem::Text { x: x0, y, text: "General".into(), font: 1, color: 0x8FB0FF });
+        y += 32.0 * us;
+        for (act, label, on) in [
+            (SAction::ToggleKeep, "Keep my canvas when I close BetterPaint (instead of asking to save)", self.keep_canvas),
+            (SAction::ToggleGrid, "Show the grid", self.grid),
+            (SAction::ToggleAutoUpdate, "Check for updates automatically", self.auto_update),
+        ] {
+            let sw = FRect::new((x1 - 40.0 * us).round(), (y + 1.0 * us).round(), (40.0 * us).round(), (22.0 * us).round());
+            let label = self.fit_text(label, sw.x - x0 - 12.0 * us, self.fonts.normal);
+            items.push(SItem::Text { x: x0, y: y + 2.0 * us, text: label, font: 0, color: TEXT });
+            items.push(SItem::Toggle { act, rect: sw, on });
+            hits.push((act, FRect::new(x0, y - 6.0 * us, x1 - x0, 36.0 * us)));
+            y += 38.0 * us;
+        }
+        y += 4.0 * us;
+        items.push(SItem::Line { x0, x1, y });
+        y += 18.0 * us;
+
+        // ---- About / updates
+        items.push(SItem::Text { x: x0, y, text: "About".into(), font: 1, color: 0x8FB0FF });
+        y += 32.0 * us;
+        let ver = format!("BetterPaint {}", crate::update::current_version());
+        let (ustatus, ubtn): (String, Vec<(SAction, &str, bool)>) = match &self.update {
+            UpdateState::Idle => ("A better Paint for solving math problems.".into(), vec![(SAction::CheckUpdate, "Check for updates", false)]),
+            UpdateState::Checking => ("Checking for updates\u{2026}".into(), vec![]),
+            UpdateState::UpToDate => ("You have the latest version.".into(), vec![(SAction::CheckUpdate, "Check again", false)]),
+            UpdateState::Available(r) => (
+                format!("Version {} is available.", r.version),
+                vec![(SAction::OpenRelease, "What's new", false), (SAction::InstallUpdate, "Update now", true)],
+            ),
+            UpdateState::Downloading => ("Downloading the update\u{2026}".into(), vec![]),
+            UpdateState::Failed(e) => (e.clone(), vec![(SAction::CheckUpdate, "Try again", false)]),
+        };
+        let mut ub = ubtn;
+        if !matches!(self.update, UpdateState::Available(_)) {
+            ub.push((SAction::OpenGithub, "GitHub", false));
+        }
+        row(&mut items, &mut hits, y, &ver, &ustatus, &ub);
+        y += 50.0 * us + pad * 0.6;
+
+        let h = y.round();
+        let px = ((self.w as f32 - w) / 2.0).round();
+        let py = ((self.h as f32 - h) / 2.0).max(lay.panel.y + lay.panel.h + 8.0).round();
+        let off = |r: FRect| FRect::new(r.x + px, r.y + py, r.w, r.h);
+        for it in items.iter_mut() {
+            match it {
+                SItem::Text { x, y, .. } => {
+                    *x += px;
+                    *y += py;
+                }
+                SItem::Button { rect, .. } | SItem::Toggle { rect, .. } => *rect = off(*rect),
+                SItem::Line { x0, x1, y } => {
+                    *x0 += px;
+                    *x1 += px;
+                    *y += py;
+                }
+            }
+        }
+        for (_, r) in hits.iter_mut() {
+            *r = off(*r);
+        }
+        SLayout { panel: FRect::new(px, py, w, h), items, hits }
+    }
+
+    pub fn settings_hit(&self, x: i32, y: i32) -> Option<SAction> {
+        self.settings_layout().hits.iter().find(|(_, r)| r.contains(x, y)).map(|(a, _)| *a)
+    }
+
+    fn draw_settings(&self, p: &mut Painter, us: f32, clip: IRect) {
+        let sl = self.settings_layout();
+        p.fill_rect(IRect::new(0, 0, self.w, self.h), 0x000000, 110);
+        let r = sl.panel;
+        p.shadow(r, 12.0 * us, 18.0 * us, 0.5);
+        p.rrect(r, 12.0 * us, PANEL, 1.0);
+        p.rrect_stroke(r.inflate(-0.5), 12.0 * us, 1.0, BORDER, 0.9);
+        for it in &sl.items {
+            match it {
+                SItem::Text { x, y, text, font, color } => {
+                    let f = match font {
+                        1 => self.fonts.bold,
+                        2 => self.fonts.big,
+                        _ => self.fonts.normal,
+                    };
+                    self.text(clip, *x as i32, *y as i32, text, *color, f);
+                }
+                SItem::Button { act, rect, text, primary } => {
+                    let hover = self.settings_hover == Some(*act);
+                    let bg = match (primary, hover) {
+                        (true, false) => ACCENT,
+                        (true, true) => 0x5A82FF,
+                        (false, false) => 0x34373E,
+                        (false, true) => 0x41454D,
+                    };
+                    if *act == SAction::Close && !hover {
+                        // plain icon button
+                    } else {
+                        p.rrect(*rect, 7.0 * us, bg, 1.0);
+                    }
+                    let (tw, th) = self.text_size(text, self.fonts.normal);
+                    let color = if *primary { 0xFFFFFF } else { TEXT };
+                    self.text(clip, (rect.cx() - tw as f32 / 2.0) as i32, (rect.cy() - th as f32 / 2.0) as i32, text, color, self.fonts.normal);
+                }
+                SItem::Toggle { act, rect, on } => {
+                    let hover = self.settings_hover == Some(*act);
+                    let track = if *on { ACCENT } else if hover { 0x55595F } else { 0x45484F };
+                    p.rrect(*rect, rect.h / 2.0, track, 1.0);
+                    let kr = rect.h / 2.0 - 3.0 * us;
+                    let kx = if *on { rect.x + rect.w - rect.h / 2.0 } else { rect.x + rect.h / 2.0 };
+                    p.circle(kx, rect.cy(), kr, 0xFFFFFF, 1.0);
+                }
+                SItem::Line { x0, x1, y } => {
+                    p.fill_rect(IRect::new(*x0 as i32, *y as i32, *x1 as i32, *y as i32 + 1), BORDER, 255);
+                }
+            }
+        }
+    }
+
+    fn settings_hash(&self) -> u64 {
+        let c = self.claude.as_ref().map(|c| (c.installed, c.logged_in, c.plan.clone(), c.email.clone()));
+        let u = match &self.update {
+            UpdateState::Idle => "idle".to_string(),
+            UpdateState::Checking => "checking".to_string(),
+            UpdateState::UpToDate => "latest".to_string(),
+            UpdateState::Available(r) => format!("avail {}", r.version),
+            UpdateState::Downloading => "dl".to_string(),
+            UpdateState::Failed(e) => format!("fail {e}"),
+        };
+        hsh((
+            (self.settings_hover, c, self.claude_checking, self.use_claude_code),
+            (self.api_key.as_deref().map(crate::ai::mask_key), self.key_busy),
+            (self.keep_canvas, self.grid, self.auto_update, u),
+            (self.w, self.h, self.fonts.us.to_bits()),
+        ))
+    }
+
+    pub fn popup_rects(&self) -> (FRect, FRect, FRect) {
+        let lay = self.layout();
+        let us = lay.us;
+        let cust = lay.items.iter().find(|(i, _)| *i == UiItem::Custom).map(|x| x.1).unwrap_or_default();
+        let pw = (232.0 * us).round();
+        let ph = (224.0 * us).round();
+        let x = (cust.cx() - pw / 2.0).clamp(8.0, (self.w as f32 - pw - 8.0).max(8.0)).round();
+        let y = (lay.panel.y + lay.panel.h + 8.0 * us).round();
+        let panel = FRect::new(x, y, pw, ph);
+        let sv = FRect::new(x + (12.0 * us).round(), y + (12.0 * us).round(), (172.0 * us).round(), (172.0 * us).round());
+        let hue = FRect::new(x + (196.0 * us).round(), sv.y, (24.0 * us).round(), sv.h);
+        (panel, sv, hue)
+    }
+
+    pub fn text_size(&self, s: &str, font: HFONT) -> (i32, i32) {
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        unsafe {
+            SelectObject(self.memdc, font);
+            GetTextExtentPoint32W(self.memdc, w.as_ptr(), w.len() as i32, &mut sz);
+        }
+        (sz.cx, sz.cy)
+    }
+
+    pub fn text(&self, clip: IRect, x: i32, y: i32, s: &str, color: u32, font: HFONT) {
+        let w: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let dc = self.memdc;
+            SaveDC(dc);
+            IntersectClipRect(dc, clip.x0, clip.y0, clip.x1, clip.y1);
+            SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, colorref(color));
+            TextOutW(dc, x, y, w.as_ptr(), w.len() as i32);
+            RestoreDC(dc, -1);
+            GdiFlush();
+        }
+    }
+
+    pub fn zoom_text(&self) -> String {
+        format!("{}%", (self.zoom * 100.0).round() as i64)
+    }
+
+    pub fn zoom_rect(&self) -> IRect {
+        let us = self.fonts.us.max(0.5);
+        let (tw, th) = self.text_size(&self.zoom_text(), self.fonts.normal);
+        let w = tw + (20.0 * us) as i32;
+        let h = th + (10.0 * us) as i32;
+        let m = (12.0 * us) as i32;
+        IRect::new(self.w - m - w, self.h - m - h, self.w - m, self.h - m)
+    }
+
+    fn tooltip_text(&self, it: UiItem) -> String {
+        match it {
+            UiItem::Tool(Tool::Select) => "Select  (S)  \u{2014}  drag to move, Ctrl+drag to duplicate".into(),
+            UiItem::Tool(Tool::Brush) => "Brush  (B)".into(),
+            UiItem::Tool(Tool::Eraser) => "Eraser  (E)  \u{2014}  right-drag also erases".into(),
+            UiItem::Tool(Tool::Line) => "Line  (L)  \u{2014}  Shift snaps the angle".into(),
+            UiItem::Tool(Tool::Arrow) => "Arrow  (A)  \u{2014}  Shift snaps the angle".into(),
+            UiItem::Tool(Tool::Rect) => "Rectangle  (R)  \u{2014}  Shift for a square".into(),
+            UiItem::Tool(Tool::Ellipse) => "Ellipse  (O)  \u{2014}  Shift for a circle".into(),
+            UiItem::Size(i) => {
+                let p = if self.tool == Tool::Eraser { ERASER_PRESETS } else { BRUSH_PRESETS };
+                format!("{} px   ([ and ] or Alt+wheel to fine-tune)", p[i as usize])
+            }
+            UiItem::Color(i) => {
+                let key = if i < 9 { format!("{}", i + 1) } else if i == 9 { "0".into() } else { String::new() };
+                if key.is_empty() {
+                    PALETTE_NAMES[i as usize].to_string()
+                } else {
+                    format!("{}  ({key})", PALETTE_NAMES[i as usize])
+                }
+            }
+            UiItem::Custom => "Custom color".into(),
+            UiItem::Undo => "Undo  (Ctrl+Z)".into(),
+            UiItem::Redo => "Redo  (Ctrl+Y)".into(),
+            UiItem::Grid => "Grid  (G)".into(),
+            UiItem::Help => "Shortcuts  (F1)".into(),
+            UiItem::Settings => "Settings, AI sign-in, updates  (Ctrl+,)".into(),
+        }
+    }
+
+    fn tooltip_rect(&self, lay: &Layout, it: UiItem) -> Option<(FRect, String)> {
+        let r = lay.items.iter().find(|(i, _)| *i == it)?.1;
+        let s = self.tooltip_text(it);
+        let (tw, th) = self.text_size(&s, self.fonts.normal);
+        let us = lay.us;
+        let w = tw as f32 + 20.0 * us;
+        let h = th as f32 + 10.0 * us;
+        let x = (r.cx() - w / 2.0).clamp(4.0, (self.w as f32 - w - 4.0).max(4.0)).round();
+        let y = (lay.panel.y + lay.panel.h + 6.0 * us).round();
+        Some((FRect::new(x, y, w.round(), h.round()), s))
+    }
+
+    fn help_rect(&self, lay: &Layout) -> FRect {
+        let us = lay.us;
+        let w = (640.0 * us).min(self.w as f32 - 16.0);
+        let h = (70.0 + HELP.len() as f32 * 24.0 + 20.0) * us;
+        FRect::new(((self.w as f32 - w) / 2.0).round(), ((self.h as f32 - h) / 2.0).max(lay.panel.y + lay.panel.h + 8.0).round(), w.round(), h.round())
+    }
+
+    fn hint_rect(&self) -> Option<IRect> {
+        if self.has_content() || self.help || self.settings_open || !matches!(self.drag, Drag::None) {
+            return None;
+        }
+        let (tw, th) = self.text_size(HINT, self.fonts.normal);
+        let x = (self.w - tw) / 2;
+        let y = self.h / 2 - th / 2;
+        Some(IRect::new(x, y, x + tw, y + th))
+    }
+
+    /// Software-drawn brush outline, only for brushes too big to be a real cursor.
+    fn ring(&self) -> Option<(f32, f32, f32)> {
+        if !self.mouse_in {
+            return None;
+        }
+        let rad = self.brush_radius()?;
+        if rad <= HW_RING_MAX {
+            return None;
+        }
+        let (x, y) = self.mouse;
+        Some((x as f32 + 0.5, y as f32 + 0.5, rad))
+    }
+
+    fn spin_phase(&self) -> u32 {
+        self.evals.first().map_or(0, |e| (e.started.elapsed().as_millis() / 90 % 8) as u32)
+    }
+
+    /// Status pills ("Asking Claude…") next to each selection waiting for an answer.
+    fn eval_pills(&self, us: f32) -> Vec<FRect> {
+        if self.evals.is_empty() {
+            return Vec::new();
+        }
+        let (tw, th) = self.text_size(EVAL_TEXT, self.fonts.normal);
+        let pw = (tw as f32 + 46.0 * us).round();
+        let ph = (th as f32 + 14.0 * us).round();
+        self.evals
+            .iter()
+            .map(|e| {
+                let s = self.sel_screen(e.rect);
+                let x = (s.x1 as f32 + 10.0 * us).min(self.w as f32 - pw - 8.0).max(8.0);
+                let y = ((s.y0 as f32 + s.y1 as f32) / 2.0 - ph / 2.0).clamp(8.0, (self.h as f32 - ph - 8.0).max(8.0));
+                FRect::new(x.round(), y.round(), pw, ph)
+            })
+            .collect()
+    }
+
+    /// Bottom-center message (what Claude read, or an error), truncated to fit.
+    fn toast_rect(&self, us: f32) -> Option<(FRect, String, bool)> {
+        let t = self.toast.as_ref()?;
+        let maxw = (self.w as f32 - 140.0 * us).max(120.0);
+        let mut s = t.text.clone();
+        let (mut tw, th) = self.text_size(&s, self.fonts.normal);
+        for _ in 0..6 {
+            if tw as f32 <= maxw {
+                break;
+            }
+            let n = s.chars().count();
+            let keep = ((n as f32 * maxw / tw as f32) as usize).saturating_sub(2).max(1);
+            s = s.chars().take(keep).collect::<String>() + "\u{2026}";
+            tw = self.text_size(&s, self.fonts.normal).0;
+        }
+        let w = tw as f32 + 36.0 * us;
+        let h = th as f32 + 18.0 * us;
+        let x = ((self.w as f32 - w) / 2.0).round();
+        let y = (self.h as f32 - h - 18.0 * us).round();
+        Some((FRect::new(x, y, w.round(), h.round()), s, t.error))
+    }
+
+    fn sel_rect_screen(&self) -> Option<IRect> {
+        let r = self.floating.as_ref().map(|f| f.rect).or(self.sel)?;
+        let s = self.sel_screen(r);
+        let c = |v: i32| v.clamp(-100_000, 100_000);
+        Some(IRect::new(c(s.x0), c(s.y0), c(s.x1), c(s.y1)))
+    }
+
+    /// Fingerprint + screen area of every overlay, used to redraw only what changed.
+    pub fn overlay_states(&self) -> Vec<(u64, Vec<IRect>)> {
+        let lay = self.layout();
+        let us = lay.us;
+        let mut v: Vec<(u64, Vec<IRect>)> = Vec::with_capacity(8);
+        match self.hint_rect() {
+            Some(r) => v.push((hsh(("hint", r)), vec![r.inflate(2)])),
+            None => v.push((0, vec![])),
+        }
+        match self.sel_rect_screen() {
+            Some(s) => {
+                let e = vec![
+                    IRect::new(s.x0 - 2, s.y0 - 2, s.x1 + 2, s.y0 + 1),
+                    IRect::new(s.x0 - 2, s.y1 - 1, s.x1 + 2, s.y1 + 2),
+                    IRect::new(s.x0 - 2, s.y0 - 2, s.x0 + 1, s.y1 + 2),
+                    IRect::new(s.x1 - 1, s.y0 - 2, s.x1 + 2, s.y1 + 2),
+                ];
+                v.push((hsh(("sel", s)), e));
+            }
+            None => v.push((1, vec![])),
+        }
+        match self.ring() {
+            Some((cx, cy, rad)) => {
+                let rr = (rad + 4.0).ceil() as i32;
+                let (ix, iy) = (cx as i32, cy as i32);
+                v.push((hsh(("ring", ix, iy, rad.to_bits())), vec![IRect::new(ix - rr, iy - rr, ix + rr + 1, iy + rr + 1)]));
+            }
+            None => v.push((2, vec![])),
+        }
+        let th = hsh((
+            (self.tool, self.brush.to_bits(), self.eraser.to_bits(), self.color, self.custom),
+            (self.hover, self.pressed, self.grid, self.can_undo(), self.can_redo()),
+            (self.popup, us.to_bits(), self.w),
+        ));
+        v.push((th, vec![lay.panel.inflate(16.0 * us).to_irect()]));
+        let zr = self.zoom_rect();
+        v.push((hsh(("zoom", self.zoom_text(), zr)), vec![zr.inflate(2)]));
+        match self.tooltip.and_then(|it| self.tooltip_rect(&lay, it)) {
+            Some((r, s)) => v.push((hsh(("tip", s, r.to_irect())), vec![r.inflate(10.0 * us).to_irect()])),
+            None => v.push((5, vec![])),
+        }
+        if self.popup {
+            let (p, _, _) = self.popup_rects();
+            v.push((
+                hsh(("pop", self.hsv.0.to_bits(), self.hsv.1.to_bits(), self.hsv.2.to_bits(), p.to_irect())),
+                vec![p.inflate(16.0 * us).to_irect()],
+            ));
+        } else {
+            v.push((6, vec![]));
+        }
+        if self.help {
+            let r = self.help_rect(&lay);
+            v.push((hsh(("help", r.to_irect())), vec![IRect::new(0, 0, self.w, self.h)]));
+        } else {
+            v.push((7, vec![]));
+        }
+        let pills = self.eval_pills(us);
+        if pills.is_empty() {
+            v.push((8, vec![]));
+        } else {
+            let rs: Vec<IRect> = pills.iter().map(|p| p.inflate(12.0 * us).to_irect()).collect();
+            v.push((hsh(("evals", self.spin_phase(), &rs)), rs));
+        }
+        match self.toast_rect(us) {
+            Some((r, s, e)) => v.push((hsh(("toast", s, r.to_irect(), e)), vec![r.inflate(14.0 * us).to_irect()])),
+            None => v.push((9, vec![])),
+        }
+        match self.update_pill() {
+            Some((r, s)) => v.push((hsh(("upd", s, r.to_irect(), self.update_hover)), vec![r.inflate(14.0 * us).to_irect()])),
+            None => v.push((10, vec![])),
+        }
+        if self.settings_open {
+            v.push((self.settings_hash(), vec![IRect::new(0, 0, self.w, self.h)]));
+        } else {
+            v.push((11, vec![]));
+        }
+        v
+    }
+
+    pub fn draw_overlays(&self, clip: IRect) {
+        let lay = self.layout();
+        let us = lay.us;
+        let mut p = unsafe { Painter::new(self.dib_px, self.w, self.h, clip) };
+
+        if let Some(r) = self.hint_rect() {
+            if !r.inflate(2).intersect(&clip).is_empty() {
+                self.text(clip, r.x0, r.y0, HINT, 0x5A5F68, self.fonts.normal);
+            }
+        }
+
+        if let Some(s) = self.sel_rect_screen() {
+            let pat = |x: i32, y: i32| if ((x + y) >> 2) & 1 == 0 { 0xF2F2F2 } else { 0x1A1A1A };
+            let (x0, y0, x1, y1) = (s.x0 - 1, s.y0 - 1, s.x1, s.y1);
+            for x in x0.max(clip.x0)..=x1.min(clip.x1 - 1) {
+                p.blend(x, y0, pat(x, y0), 255);
+                p.blend(x, y1, pat(x, y1), 255);
+            }
+            for y in y0.max(clip.y0)..=y1.min(clip.y1 - 1) {
+                p.blend(x0, y, pat(x0, y), 255);
+                p.blend(x1, y, pat(x1, y), 255);
+            }
+        }
+
+        if let Some((cx, cy, rad)) = self.ring() {
+            p.ring(cx, cy, rad, 3.0, 0x000000, 0.6);
+            p.ring(cx, cy, rad, 1.0, 0xFFFFFF, 1.0);
+        }
+
+        if !lay.panel.inflate(16.0 * us).to_irect().intersect(&clip).is_empty() {
+            self.draw_toolbar(&mut p, &lay, clip);
+        }
+
+        let zr = self.zoom_rect();
+        if !zr.intersect(&clip).is_empty() {
+            let f = FRect::new(zr.x0 as f32, zr.y0 as f32, zr.w() as f32, zr.h() as f32);
+            p.rrect(f, f.h / 2.0, PANEL, 0.92);
+            let t = self.zoom_text();
+            let (tw, th) = self.text_size(&t, self.fonts.normal);
+            self.text(clip, zr.x0 + (zr.w() - tw) / 2, zr.y0 + (zr.h() - th) / 2, &t, TEXT_DIM, self.fonts.normal);
+        }
+
+        let phase = self.spin_phase();
+        for r in self.eval_pills(us) {
+            if r.inflate(12.0 * us).to_irect().intersect(&clip).is_empty() {
+                continue;
+            }
+            p.shadow(r, r.h / 2.0, 8.0 * us, 0.35);
+            p.rrect(r, r.h / 2.0, PANEL, 1.0);
+            p.rrect_stroke(r.inflate(-0.5), r.h / 2.0, 1.0, BORDER, 0.9);
+            let (cx, cy) = (r.x + 16.0 * us, r.cy());
+            for i in 0..8u32 {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                let age = (phase + 8 - i) % 8;
+                let alpha = 1.0 - age as f32 / 8.0;
+                p.circle(cx + a.cos() * 5.5 * us, cy + a.sin() * 5.5 * us, 1.6 * us, ANSWER, alpha.max(0.15));
+            }
+            let (_, th) = self.text_size(EVAL_TEXT, self.fonts.normal);
+            self.text(clip, (r.x + 30.0 * us) as i32, (r.cy() - th as f32 / 2.0) as i32, EVAL_TEXT, TEXT, self.fonts.normal);
+        }
+
+        if let Some((r, s)) = self.tooltip.and_then(|it| self.tooltip_rect(&lay, it)) {
+            if !r.inflate(10.0 * us).to_irect().intersect(&clip).is_empty() {
+                p.shadow(r, 6.0 * us, 8.0 * us, 0.35);
+                p.rrect(r, 6.0 * us, 0x15161A, 1.0);
+                p.rrect_stroke(r, 6.0 * us, 1.0, BORDER, 0.8);
+                let (_, th) = self.text_size(&s, self.fonts.normal);
+                self.text(clip, (r.x + 10.0 * us) as i32, (r.cy() - th as f32 / 2.0) as i32, &s, TEXT, self.fonts.normal);
+            }
+        }
+
+        if let Some((r, s)) = self.update_pill() {
+            if !r.inflate(14.0 * us).to_irect().intersect(&clip).is_empty() {
+                p.shadow(r, r.h / 2.0, 8.0 * us, 0.35);
+                p.rrect(r, r.h / 2.0, if self.update_hover { 0x5A82FF } else { ACCENT }, 1.0);
+                let (tw, th) = self.text_size(&s, self.fonts.bold);
+                self.text(clip, (r.cx() - tw as f32 / 2.0) as i32, (r.cy() - th as f32 / 2.0) as i32, &s, 0xFFFFFF, self.fonts.bold);
+            }
+        }
+
+        if self.popup {
+            self.draw_popup(&mut p, us, clip);
+        }
+
+        if self.help {
+            self.draw_help(&mut p, &lay, clip);
+        }
+
+        if self.settings_open {
+            self.draw_settings(&mut p, us, clip);
+        }
+
+        // Toasts go on top of everything, including Settings.
+        if let Some((r, s, err)) = self.toast_rect(us) {
+            if !r.inflate(14.0 * us).to_irect().intersect(&clip).is_empty() {
+                p.shadow(r, 8.0 * us, 10.0 * us, 0.4);
+                p.rrect(r, 8.0 * us, 0x15161A, 1.0);
+                p.rrect_stroke(r.inflate(-0.5), 8.0 * us, 1.0, if err { 0xE05252 } else { BORDER }, 0.9);
+                let (_, th) = self.text_size(&s, self.fonts.normal);
+                let color = if err { 0xFF9A9A } else { TEXT };
+                self.text(clip, (r.x + 18.0 * us) as i32, (r.cy() - th as f32 / 2.0) as i32, &s, color, self.fonts.normal);
+            }
+        }
+    }
+
+    fn draw_toolbar(&self, p: &mut Painter, lay: &Layout, clip: IRect) {
+        let us = lay.us;
+        let panel = lay.panel;
+        let rad = 11.0 * us;
+        p.shadow(FRect::new(panel.x, panel.y + 2.0 * us, panel.w, panel.h), rad, 14.0 * us, 0.40);
+        p.rrect(panel, rad, PANEL, 1.0);
+        p.rrect_stroke(panel.inflate(-0.5), rad, 1.0, BORDER, 0.9);
+        for &sx in &lay.seps {
+            let r = IRect::new(sx as i32, (panel.y + 12.0 * us) as i32, sx as i32 + 1, (panel.y + panel.h - 12.0 * us) as i32);
+            p.fill_rect(r, BORDER, 255);
+        }
+        let presets = if self.tool == Tool::Eraser { ERASER_PRESETS } else { BRUSH_PRESETS };
+        let cur = self.cur_size();
+        for &(it, r) in &lay.items {
+            if r.to_irect().inflate(4).intersect(&clip).is_empty() {
+                continue;
+            }
+            let hovered = self.hover == Some(it);
+            let pressed = self.pressed == Some(it);
+            let active = match it {
+                UiItem::Tool(t) => self.tool == t,
+                UiItem::Size(i) => (presets[i as usize] - cur).abs() < 0.01,
+                UiItem::Grid => self.grid,
+                UiItem::Help => self.help,
+                _ => false,
+            };
+            let enabled = match it {
+                UiItem::Undo => self.can_undo(),
+                UiItem::Redo => self.can_redo(),
+                _ => true,
+            };
+            match it {
+                UiItem::Color(_) | UiItem::Custom => {}
+                _ => {
+                    let br = r.inflate(-1.0 * us);
+                    if active && matches!(it, UiItem::Tool(_)) {
+                        p.rrect(br, 7.0 * us, ACCENT, 1.0);
+                    } else if active {
+                        p.rrect(br, 7.0 * us, HOVER, 1.0);
+                    } else if pressed {
+                        p.rrect(br, 7.0 * us, BORDER, 1.0);
+                    } else if hovered && enabled {
+                        p.rrect(br, 7.0 * us, HOVER, 1.0);
+                    }
+                }
+            }
+            let ic = if active && matches!(it, UiItem::Tool(_)) { 0xFFFFFF } else { ICON };
+            let alpha = if enabled { 1.0 } else { 0.32 };
+            match it {
+                UiItem::Size(i) => {
+                    let rr = [2.0, 3.0, 4.5, 6.5][i as usize] * us;
+                    p.circle(r.cx(), r.cy(), rr, ic, 1.0);
+                }
+                UiItem::Color(i) => {
+                    let c = PALETTE[i as usize];
+                    let (cx, cy) = (r.cx(), r.cy());
+                    if self.color == c {
+                        p.ring(cx, cy, 12.0 * us, 1.8 * us, 0xFFFFFF, 0.95);
+                    } else if hovered {
+                        p.ring(cx, cy, 11.5 * us, 1.5 * us, 0xFFFFFF, 0.35);
+                    }
+                    p.circle(cx, cy, 8.5 * us, c, 1.0);
+                    p.ring(cx, cy, 8.5 * us, 1.0, 0xFFFFFF, 0.12);
+                }
+                UiItem::Custom => {
+                    let (cx, cy) = (r.cx(), r.cy());
+                    let selected = self.color == self.custom && !PALETTE.contains(&self.color);
+                    if selected || self.popup {
+                        p.ring(cx, cy, 12.5 * us, 1.8 * us, 0xFFFFFF, 0.95);
+                    } else if hovered {
+                        p.ring(cx, cy, 12.0 * us, 1.5 * us, 0xFFFFFF, 0.35);
+                    }
+                    let ro = 9.0 * us;
+                    let bb = FRect::new(cx - ro - 2.0, cy - ro - 2.0, 2.0 * ro + 4.0, 2.0 * ro + 4.0);
+                    p.sdf_rgb(bb, 1.0, |x, y| {
+                        let (dx, dy) = (x - cx, y - cy);
+                        let d = ((dx * dx + dy * dy).sqrt() - 7.5 * us).abs() - 1.7 * us;
+                        let a = dy.atan2(dx) / std::f32::consts::TAU + 0.5;
+                        (d, hsv_to_rgb(a, 0.8, 1.0))
+                    });
+                    p.circle(cx, cy, 4.5 * us, self.custom, 1.0);
+                }
+                _ => self.draw_icon(p, it, r, us, ic, alpha, clip),
+            }
+        }
+        let label = format!("{} px", cur.round() as i32);
+        let (tw, th) = self.text_size(&label, self.fonts.normal);
+        let lr = lay.label;
+        let _ = tw;
+        self.text(clip, (lr.x + 2.0 * us) as i32, (lr.cy() - th as f32 / 2.0) as i32, &label, TEXT_DIM, self.fonts.normal);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_icon(&self, p: &mut Painter, it: UiItem, r: FRect, us: f32, c: u32, a: f32, clip: IRect) {
+        let o = |x: f32, y: f32| (r.x + x * us, r.y + y * us);
+        let lw = 1.8 * us;
+        match it {
+            UiItem::Tool(Tool::Select) => {
+                for (x0, y0, x1, y1) in [(8.5, 8.5, 23.5, 8.5), (8.5, 23.5, 23.5, 23.5), (8.5, 8.5, 8.5, 23.5), (23.5, 8.5, 23.5, 23.5)] {
+                    for (t0, t1) in [(0.0, 3.5), (5.75, 9.25), (11.5, 15.0)] {
+                        let f = |t: f32| (x0 + (x1 - x0) * t / 15.0, y0 + (y1 - y0) * t / 15.0);
+                        let (a0, a1) = (f(t0), f(t1));
+                        p.line(o(a0.0, a0.1), o(a1.0, a1.1), lw, c, a);
+                    }
+                }
+            }
+            UiItem::Tool(Tool::Brush) => {
+                let pts: Vec<(f32, f32)> = (0..=24)
+                    .map(|i| {
+                        let t = i as f32 / 24.0;
+                        o(7.0 + 18.0 * t, 16.0 - 5.5 * (t * std::f32::consts::TAU).sin())
+                    })
+                    .collect();
+                p.polyline(&pts, 2.4 * us, c, a);
+            }
+            UiItem::Tool(Tool::Eraser) => {
+                let (cx, cy) = o(16.0, 16.0);
+                let (cs, sn) = (std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
+                let (hw, hh) = (9.5 * us, 5.0 * us);
+                let local = move |x: f32, y: f32| {
+                    let (dx, dy) = (x - cx, y - cy);
+                    (dx * cs + dy * sn, -dx * sn + dy * cs)
+                };
+                let bx = FRect::new(-hw, -hh, 2.0 * hw, 2.0 * hh);
+                let bb = FRect::new(cx - 12.0 * us, cy - 12.0 * us, 24.0 * us, 24.0 * us);
+                p.sdf(bb, c, a, |x, y| {
+                    let (lx, ly) = local(x, y);
+                    sd_rrect(lx, ly, bx, 2.0 * us).abs() - lw * 0.5
+                });
+                p.sdf(bb, c, a, |x, y| {
+                    let (lx, ly) = local(x, y);
+                    sd_rrect(lx, ly, bx, 2.0 * us).max(lx + 2.5 * us)
+                });
+            }
+            UiItem::Tool(Tool::Line) => p.line(o(9.0, 23.0), o(23.0, 9.0), lw, c, a),
+            UiItem::Tool(Tool::Arrow) => {
+                p.line(o(9.0, 23.0), o(23.0, 9.0), lw, c, a);
+                p.polyline(&[o(16.5, 9.0), o(23.0, 9.0), o(23.0, 15.5)], lw, c, a);
+            }
+            UiItem::Tool(Tool::Rect) => {
+                let (x, y) = o(8.0, 10.0);
+                p.rrect_stroke(FRect::new(x, y, 16.0 * us, 12.0 * us), 2.0 * us, lw, c, a);
+            }
+            UiItem::Tool(Tool::Ellipse) => {
+                let (cx, cy) = o(16.0, 16.0);
+                let (ea, eb) = (8.5 * us, 6.5 * us);
+                let bb = FRect::new(cx - ea - 2.0, cy - eb - 2.0, 2.0 * ea + 4.0, 2.0 * eb + 4.0);
+                p.sdf(bb, c, a, |x, y| {
+                    let (dx, dy) = ((x - cx) / ea, (y - cy) / eb);
+                    let k = (dx * dx + dy * dy).sqrt();
+                    ((k - 1.0) * eb.min(ea)).abs() - lw * 0.5
+                });
+            }
+            UiItem::Undo | UiItem::Redo => {
+                let m = |x: f32, y: f32| if it == UiItem::Redo { o(32.0 - x, y) } else { o(x, y) };
+                let mut body = vec![m(9.5, 13.0), m(18.0, 13.0)];
+                for i in 0..=12 {
+                    let t = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 12.0;
+                    body.push(m(18.0 + 5.0 * t.cos(), 18.0 + 5.0 * t.sin()));
+                }
+                body.push(m(12.5, 23.0));
+                p.polyline(&body, lw, c, a);
+                p.polyline(&[m(13.5, 9.0), m(9.5, 13.0), m(13.5, 17.0)], lw, c, a);
+            }
+            UiItem::Grid => {
+                for v in [12.5, 19.5] {
+                    p.line(o(v, 8.0), o(v, 24.0), 1.4 * us, c, a);
+                    p.line(o(8.0, v), o(24.0, v), 1.4 * us, c, a);
+                }
+            }
+            UiItem::Settings => {
+                let (cx, cy) = o(16.0, 16.0);
+                for i in 0..8 {
+                    let ang = i as f32 * std::f32::consts::TAU / 8.0;
+                    let (dx, dy) = (ang.cos() * us, ang.sin() * us);
+                    p.line((cx + dx * 5.5, cy + dy * 5.5), (cx + dx * 8.6, cy + dy * 8.6), 2.6 * us, c, a);
+                }
+                p.ring(cx, cy, 5.6 * us, 2.2 * us, c, a);
+            }
+            UiItem::Help => {
+                let (tw, th) = self.text_size("?", self.fonts.big);
+                self.text(clip, (r.cx() - tw as f32 / 2.0).round() as i32, (r.cy() - th as f32 / 2.0).round() as i32, "?", c, self.fonts.big);
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_popup(&self, p: &mut Painter, us: f32, clip: IRect) {
+        let (panel, sv, hue) = self.popup_rects();
+        if panel.inflate(16.0 * us).to_irect().intersect(&clip).is_empty() {
+            return;
+        }
+        p.shadow(FRect::new(panel.x, panel.y + 2.0 * us, panel.w, panel.h), 10.0 * us, 14.0 * us, 0.45);
+        p.rrect(panel, 10.0 * us, PANEL, 1.0);
+        p.rrect_stroke(panel.inflate(-0.5), 10.0 * us, 1.0, BORDER, 0.9);
+        let (h, s, v) = self.hsv;
+        p.sdf_rgb(sv, 1.0, |x, y| {
+            let ss = ((x - sv.x) / sv.w).clamp(0.0, 1.0);
+            let vv = 1.0 - ((y - sv.y) / sv.h).clamp(0.0, 1.0);
+            (sd_rrect(x, y, sv, 4.0 * us), hsv_to_rgb(h, ss, vv))
+        });
+        p.sdf_rgb(hue, 1.0, |x, y| {
+            let hh = ((y - hue.y) / hue.h).clamp(0.0, 0.999);
+            (sd_rrect(x, y, hue, 4.0 * us), hsv_to_rgb(hh, 1.0, 1.0))
+        });
+        let (mx, my) = (sv.x + s * sv.w, sv.y + (1.0 - v) * sv.h);
+        p.ring(mx, my, 6.0 * us, 2.0 * us, 0x000000, 0.5);
+        p.ring(mx, my, 6.0 * us, 1.4 * us, 0xFFFFFF, 1.0);
+        let hy = hue.y + h * hue.h;
+        let mk = FRect::new(hue.x - 2.0 * us, hy - 3.0 * us, hue.w + 4.0 * us, 6.0 * us);
+        p.rrect_stroke(mk, 3.0 * us, 2.0 * us, 0x000000, 0.5);
+        p.rrect_stroke(mk, 3.0 * us, 1.4 * us, 0xFFFFFF, 1.0);
+        let sw = FRect::new(sv.x, sv.y + sv.h + 10.0 * us, 24.0 * us, 18.0 * us);
+        p.rrect(sw, 4.0 * us, self.custom, 1.0);
+        p.rrect_stroke(sw, 4.0 * us, 1.0, 0xFFFFFF, 0.15);
+        let t = format!("#{:06X}", self.custom);
+        let (_, th) = self.text_size(&t, self.fonts.normal);
+        self.text(clip, (sw.x + sw.w + 10.0 * us) as i32, (sw.cy() - th as f32 / 2.0) as i32, &t, TEXT, self.fonts.normal);
+    }
+
+    fn draw_help(&self, p: &mut Painter, lay: &Layout, clip: IRect) {
+        let us = lay.us;
+        p.fill_rect(IRect::new(0, 0, self.w, self.h), 0x000000, 110);
+        let r = self.help_rect(lay);
+        p.shadow(r, 12.0 * us, 18.0 * us, 0.5);
+        p.rrect(r, 12.0 * us, PANEL, 1.0);
+        p.rrect_stroke(r.inflate(-0.5), 12.0 * us, 1.0, BORDER, 0.9);
+        let x = r.x + 24.0 * us;
+        let mut y = r.y + 20.0 * us;
+        self.text(clip, x as i32, y as i32, "BetterPaint \u{2014} shortcuts", TEXT, self.fonts.big);
+        let hint = "click anywhere to close";
+        let (tw, _) = self.text_size(hint, self.fonts.normal);
+        self.text(clip, (r.x + r.w - 24.0 * us) as i32 - tw, (y + 3.0 * us) as i32, hint, TEXT_DIM, self.fonts.normal);
+        y += 44.0 * us;
+        for (k, d) in HELP {
+            self.text(clip, x as i32, y as i32, k, 0x8FB0FF, self.fonts.bold);
+            self.text(clip, (x + 120.0 * us) as i32, y as i32, d, TEXT, self.fonts.normal);
+            y += 24.0 * us;
+        }
+    }
+}
