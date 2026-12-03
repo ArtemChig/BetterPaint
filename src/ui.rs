@@ -107,8 +107,108 @@ pub struct CardLayout {
     pub footer: String,
 }
 
+/// What a menu item does.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MenuCmd {
+    NewBoard,
+    Open,
+    Recent(usize),
+    Library,
+    Save,
+    SaveAs,
+    Export,
+    ShowInFolder,
+    Settings,
+    Exit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    CopyTransparent,
+    Paste,
+    Delete,
+    SelectAll,
+    Deselect,
+    ZoomIn,
+    ZoomOut,
+    ActualSize,
+    FitAll,
+    ResetView,
+    ToggleGrid,
+    Evaluate,
+    Ask,
+    UseClaude,
+    UseChatGPT,
+    AiAccounts,
+    Shortcuts,
+    CheckUpdates,
+    WhatsNew,
+    Github,
+    About,
+}
+
+/// One row of a drop-down menu (an empty label is a separator).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct MenuItem {
+    pub label: String,
+    pub keys: &'static str,
+    pub cmd: Option<MenuCmd>,
+    pub enabled: bool,
+    pub checked: bool,
+    pub sub: Vec<MenuItem>,
+}
+
+impl MenuItem {
+    fn new(label: &str, keys: &'static str, cmd: MenuCmd, enabled: bool) -> MenuItem {
+        MenuItem { label: label.into(), keys, cmd: Some(cmd), enabled, checked: false, sub: Vec::new() }
+    }
+    fn check(mut self, on: bool) -> MenuItem {
+        self.checked = on;
+        self
+    }
+    fn sep() -> MenuItem {
+        MenuItem { label: String::new(), keys: "", cmd: None, enabled: false, checked: false, sub: Vec::new() }
+    }
+    pub fn is_sep(&self) -> bool {
+        self.label.is_empty()
+    }
+    /// Can be clicked / chosen with Enter (separators, disabled rows and submenus can't).
+    pub fn actionable(&self) -> bool {
+        self.enabled && self.cmd.is_some() && self.sub.is_empty()
+    }
+}
+
+/// The menu bar's titles and their Alt+letter keys.
+pub const MENUS: [(&str, char); 5] = [("File", 'F'), ("Edit", 'E'), ("View", 'V'), ("AI", 'A'), ("Help", 'H')];
+
+/// Where the menu bar and the open menu are.
+pub struct MenuLayout {
+    pub us: f32,
+    pub bar: FRect,
+    pub titles: Vec<FRect>,
+    pub items: Vec<MenuItem>,
+    pub drop: Option<FRect>,
+    pub rows: Vec<FRect>,
+    pub sub_items: Vec<MenuItem>,
+    pub sub: Option<FRect>,
+    pub sub_rows: Vec<FRect>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MenuHit {
+    /// The empty part of the menu bar.
+    Bar,
+    Title(usize),
+    Item(usize),
+    SubItem(usize),
+    /// Inside an open menu, but not on a row that does anything.
+    Panel,
+}
+
 pub struct Layout {
     pub us: f32,
+    /// The menu bar across the top.
+    pub bar: FRect,
     pub panel: FRect,
     pub items: Vec<(UiItem, FRect)>,
     pub seps: Vec<f32>,
@@ -150,10 +250,11 @@ fn colorref(c: u32) -> u32 {
 
 const ASK_HINT: &str = "Enter to ask  \u{b7}  Shift+Enter for a new line  \u{b7}  Esc to cancel";
 
-const HELP: [(&str, &str); 22] = [
+const HELP: [(&str, &str); 23] = [
     ("=", "With an area selected: the AI reads the handwriting and writes the answer"),
     ("/", "With an area selected: ask the AI a question (it draws only if you ask it to)"),
     ("Ctrl+L", "Library: all your boards   \u{b7}   Ctrl+N = new board"),
+    ("Alt+F  E  V  A  H", "Open the File, Edit, View, AI and Help menus"),
     ("Ctrl+Shift+C", "Copy the selection with a transparent background"),
     ("Ctrl+,", "Settings: sign in to AI, preferences, updates"),
     ("B", "Brush"),
@@ -166,14 +267,17 @@ const HELP: [(&str, &str); 22] = [
     ("Ctrl+wheel", "Zoom at the cursor   \u{b7}   Ctrl+0 = 100%   \u{b7}   F = fit everything"),
     ("Middle-drag", "Pan   \u{b7}   or hold Space and drag"),
     ("Ctrl+V", "Paste an image (screenshots, copied images, image files)"),
-    ("Ctrl+C / X", "Copy / cut the selection   \u{b7}   Ctrl+A selects everything"),
+    ("Ctrl+C / X", "Copy / cut the selection   \u{b7}   Ctrl+A selects everything, Ctrl+D deselects"),
     ("Delete", "Delete the selection   \u{b7}   Enter or Esc drops it in place"),
     ("Arrows", "Nudge the selection (Shift = 10 px)"),
     ("Ctrl+Z / Y", "Undo / redo"),
-    ("Ctrl+S", "Save the board (.bpaint)   \u{b7}   Ctrl+Shift+S = save as   \u{b7}   Ctrl+E = export PNG"),
+    ("Ctrl+S", "Save (asks where the first time)   \u{b7}   Ctrl+Shift+S = save as   \u{b7}   Ctrl+E = PNG"),
     ("Ctrl+O", "Open a board, or insert an image"),
     ("G", "Toggle the grid"),
 ];
+
+/// Height of the menu bar (in UI units).
+const MENU_BAR_H: f32 = 30.0;
 
 const HINT: &str = "Draw anywhere   \u{b7}   Ctrl+V pastes an image   \u{b7}   F1 shows all shortcuts";
 
@@ -234,7 +338,8 @@ impl App {
         let us = s.min((self.w as f32 - 16.0) / total).max(0.45);
         let pw = (total * us).round();
         let px = ((self.w as f32 - pw) / 2.0).round();
-        let py = (8.0 * us).round();
+        let bar_h = (MENU_BAR_H * us).round();
+        let py = (bar_h + 8.0 * us).round();
         let ph = ((BTN + 2.0 * PAD) * us).round();
         let by = (py + PAD * us).round();
         let bh = (BTN * us).round();
@@ -248,6 +353,7 @@ impl App {
             .collect();
         Layout {
             us,
+            bar: FRect::new(0.0, 0.0, self.w as f32, bar_h),
             panel: FRect::new(px, py, pw, ph),
             items,
             seps: seps.into_iter().map(|s| (px + s * us).round()).collect(),
@@ -413,6 +519,8 @@ impl App {
     pub fn over_ui(&self, x: i32, y: i32) -> bool {
         let lay = self.layout();
         self.lib_open
+            || lay.bar.contains(x, y)
+            || self.menu_hit(x, y).is_some()
             || lay.panel.contains(x, y)
             || self.zoom_rect().contains(x, y)
             || self.ask_layout().is_some_and(|(c, _)| c.contains(x, y))
@@ -429,17 +537,14 @@ impl App {
             UpdateState::Downloading => "Updating\u{2026}".to_string(),
             _ => return None,
         };
+        // At the right end of the menu bar.
         let lay = self.layout();
         let us = lay.us;
-        let (tw, th) = self.text_size(&text, self.fonts.bold);
+        let tw = self.text_size(&text, self.fonts.bold).0;
         let w = (tw as f32 + 28.0 * us).round();
-        let h = (th as f32 + 12.0 * us).round();
-        let mut x = (self.w as f32 - 12.0 * us - w).round();
-        let mut y = (lay.panel.cy() - h / 2.0).round();
-        if x < lay.panel.x + lay.panel.w + 8.0 * us {
-            x = (self.w as f32 - 12.0 * us - w).round();
-            y = (lay.panel.y + lay.panel.h + 8.0 * us).round();
-        }
+        let h = (lay.bar.h - 8.0 * us).round();
+        let x = (self.w as f32 - 8.0 * us - w).round();
+        let y = (lay.bar.y + 4.0 * us).round();
         Some((FRect::new(x, y, w, h), text))
     }
 
@@ -571,7 +676,7 @@ impl App {
         row(&mut items, &mut hits, y - 4.0 * us, "Boards folder", &format!("New boards are saved in {folder_s}"), &[(SAction::OpenBoardsFolder, "Open folder", false)]);
         y += 54.0 * us;
         for (act, label, on) in [
-            (SAction::ToggleAutosave, "Save boards automatically (no save prompts)", self.autosave),
+            (SAction::ToggleAutosave, "Save changes to saved boards automatically", self.autosave),
             (SAction::ToggleGrid, "Show the grid", self.grid),
             (SAction::ToggleAutoUpdate, "Check for updates automatically", self.auto_update),
         ] {
@@ -704,17 +809,283 @@ impl App {
         ))
     }
 
+    // ------------------------------------------------------------------ menus
+
+    /// The rows of menu `i`, reflecting what can be done right now.
+    pub fn menu_items(&self, i: usize) -> Vec<MenuItem> {
+        use MenuCmd::*;
+        let has_sel = self.sel.is_some() || self.floating.is_some();
+        let n = MenuItem::new;
+        match i {
+            0 => {
+                let recent: Vec<MenuItem> = self
+                    .library
+                    .sorted()
+                    .into_iter()
+                    .take(10)
+                    .enumerate()
+                    .map(|(k, e)| n(&crate::board::name_of(&e.path), "", Recent(k), e.path.is_file()).check(self.is_current_board(&e.path)))
+                    .collect();
+                let mut open_recent = n("Open Recent", "", Recent(usize::MAX), !recent.is_empty());
+                open_recent.sub = recent;
+                let exit = if cfg!(target_os = "macos") { n("Quit BetterPaint", "Ctrl+Q", Exit, true) } else { n("Exit", "Alt+F4", Exit, true) };
+                vec![
+                    n("New Board", "Ctrl+N", NewBoard, true),
+                    n("Open\u{2026}", "Ctrl+O", Open, true),
+                    open_recent,
+                    n("Library", "Ctrl+L", Library, true),
+                    MenuItem::sep(),
+                    n("Save", "Ctrl+S", Save, true),
+                    n("Save As\u{2026}", "Ctrl+Shift+S", SaveAs, true),
+                    n("Export as PNG\u{2026}", "Ctrl+E", Export, self.has_content()),
+                    n(if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Folder" }, "", ShowInFolder, self.file_path.is_some()),
+                    MenuItem::sep(),
+                    n("Settings\u{2026}", "Ctrl+,", Settings, true),
+                    MenuItem::sep(),
+                    exit,
+                ]
+            }
+            1 => vec![
+                n("Undo", "Ctrl+Z", Undo, self.can_undo()),
+                n("Redo", "Ctrl+Y", Redo, self.can_redo()),
+                MenuItem::sep(),
+                n("Cut", "Ctrl+X", Cut, has_sel),
+                n("Copy", "Ctrl+C", Copy, has_sel),
+                n("Copy with Transparency", "Ctrl+Shift+C", CopyTransparent, has_sel),
+                n("Paste", "Ctrl+V", Paste, true),
+                n("Delete", "Del", Delete, has_sel),
+                MenuItem::sep(),
+                n("Select All", "Ctrl+A", SelectAll, self.has_content()),
+                n("Deselect", "Ctrl+D", Deselect, has_sel),
+            ],
+            2 => vec![
+                n("Zoom In", "Ctrl++", ZoomIn, true),
+                n("Zoom Out", "Ctrl+-", ZoomOut, true),
+                n("Actual Size (100%)", "Ctrl+0", ActualSize, true),
+                n("Fit Everything", "F", FitAll, true),
+                n("Back to the Start", "Home", ResetView, true),
+                MenuItem::sep(),
+                n("Grid", "G", ToggleGrid, true).check(self.grid),
+            ],
+            3 => {
+                let claude = self.provider == crate::settings::Provider::Claude;
+                vec![
+                    n("Evaluate Selection", "=", Evaluate, has_sel),
+                    n("Ask About Selection\u{2026}", "/", Ask, has_sel),
+                    MenuItem::sep(),
+                    n("Answer with Claude", "", UseClaude, true).check(claude),
+                    n("Answer with ChatGPT", "", UseChatGPT, true).check(!claude),
+                    MenuItem::sep(),
+                    n("Sign-in and API Keys\u{2026}", "", AiAccounts, true),
+                ]
+            }
+            _ => vec![
+                n("Keyboard Shortcuts", "F1", Shortcuts, true),
+                MenuItem::sep(),
+                n("Check for Updates\u{2026}", "", CheckUpdates, true),
+                n("What's New", "", WhatsNew, true),
+                n("BetterPaint on GitHub", "", Github, true),
+                MenuItem::sep(),
+                n("About BetterPaint", "", About, true),
+            ],
+        }
+    }
+
+    pub fn menu_layout(&self) -> MenuLayout {
+        let lay = self.layout();
+        let us = lay.us;
+        let bar = lay.bar;
+        let mut titles = Vec::with_capacity(MENUS.len());
+        let mut x = (6.0 * us).round();
+        for (t, _) in MENUS {
+            let w = (self.text_size(t, self.fonts.normal).0 as f32 + 20.0 * us).round();
+            titles.push(FRect::new(x, (bar.y + 3.0 * us).round(), w, (bar.h - 6.0 * us).round()));
+            x += w;
+        }
+        let row_h = (27.0 * us).round();
+        let sep_h = (9.0 * us).round();
+        let pad = (5.0 * us).round();
+        // A panel of rows at (x, y); returns (panel, rows).
+        let panel = |items: &[MenuItem], x: f32, y: f32, flip_from: Option<f32>| -> (FRect, Vec<FRect>) {
+            let mut wmax = 0f32;
+            for it in items.iter().filter(|i| !i.is_sep()) {
+                let lw = self.text_size(&it.label, self.fonts.normal).0 as f32;
+                let kw = if it.keys.is_empty() { 0.0 } else { self.text_size(it.keys, self.fonts.normal).0 as f32 + 28.0 * us };
+                wmax = wmax.max(lw + kw);
+            }
+            let w = (wmax + 70.0 * us).max(200.0 * us).round();
+            let h: f32 = items.iter().map(|i| if i.is_sep() { sep_h } else { row_h }).sum::<f32>() + 2.0 * pad;
+            let mut px = x;
+            if px + w > self.w as f32 - 4.0 {
+                px = match flip_from {
+                    Some(left) => left - w + 4.0 * us,
+                    None => self.w as f32 - 4.0 - w,
+                };
+            }
+            let px = px.max(4.0).round();
+            let py = y.min(self.h as f32 - h - 4.0).max(bar.h).round();
+            let mut rows = Vec::with_capacity(items.len());
+            let mut ry = py + pad;
+            for it in items {
+                let rh = if it.is_sep() { sep_h } else { row_h };
+                rows.push(FRect::new(px + pad, ry, w - 2.0 * pad, rh));
+                ry += rh;
+            }
+            (FRect::new(px, py, w, h), rows)
+        };
+        let mut l = MenuLayout {
+            us,
+            bar,
+            titles,
+            items: Vec::new(),
+            drop: None,
+            rows: Vec::new(),
+            sub_items: Vec::new(),
+            sub: None,
+            sub_rows: Vec::new(),
+        };
+        if let Some(m) = self.menu_open {
+            let t = l.titles[m];
+            l.items = self.menu_items(m);
+            let (d, rows) = panel(&l.items, t.x, bar.h + 1.0, None);
+            if let Some(si) = self.menu_sub.filter(|&i| l.items.get(i).is_some_and(|it| !it.sub.is_empty() && it.enabled)) {
+                l.sub_items = l.items[si].sub.clone();
+                let (sp, srows) = panel(&l.sub_items, d.x + d.w - 4.0 * us, rows[si].y - pad, Some(d.x));
+                l.sub = Some(sp);
+                l.sub_rows = srows;
+            }
+            l.drop = Some(d);
+            l.rows = rows;
+        }
+        l
+    }
+
+    pub fn menu_hit(&self, x: i32, y: i32) -> Option<MenuHit> {
+        if self.settings_open {
+            return None;
+        }
+        let l = self.menu_layout();
+        if let Some(sp) = l.sub {
+            if sp.contains(x, y) {
+                return Some(match l.sub_rows.iter().position(|r| r.contains(x, y)) {
+                    Some(i) if l.sub_items[i].actionable() => MenuHit::SubItem(i),
+                    _ => MenuHit::Panel,
+                });
+            }
+        }
+        if let Some(d) = l.drop {
+            if d.contains(x, y) {
+                return Some(match l.rows.iter().position(|r| r.contains(x, y)) {
+                    Some(i) if !l.items[i].is_sep() => MenuHit::Item(i),
+                    _ => MenuHit::Panel,
+                });
+            }
+        }
+        if let Some(i) = l.titles.iter().position(|r| r.contains(x, y)) {
+            return Some(MenuHit::Title(i));
+        }
+        l.bar.contains(x, y).then_some(MenuHit::Bar)
+    }
+
+    fn menu_bar_hash(&self) -> u64 {
+        let name = self.doc_name();
+        let dirty = self.is_dirty() && (self.has_content() || self.file_path.is_some());
+        hsh(("bar", self.menu_open, self.menu_hot, name, dirty, self.w, self.fonts.us.to_bits()))
+    }
+
+    fn menus_hash(&self, l: &MenuLayout) -> u64 {
+        hsh(("menus", self.menu_open, self.menu_sub, self.menu_hot, &l.items, l.drop.map(|d| d.to_irect()), l.sub.map(|d| d.to_irect())))
+    }
+
+    fn draw_menu_bar(&self, p: &mut Painter, clip: IRect, l: &MenuLayout) {
+        let us = l.us;
+        let bar = l.bar.to_irect();
+        if bar.intersect(&clip).is_empty() {
+            return;
+        }
+        p.fill_rect(bar, 0x202125, 255);
+        p.fill_rect(IRect::new(bar.x0, bar.y1 - 1, bar.x1, bar.y1), BORDER, 255);
+        for (i, r) in l.titles.iter().enumerate() {
+            let open = self.menu_open == Some(i);
+            if open || self.menu_hot == Some(MenuHit::Title(i)) {
+                p.rrect(*r, 5.0 * us, if open { 0x41454D } else { HOVER }, 1.0);
+            }
+            let t = MENUS[i].0;
+            let (tw, th) = self.text_size(t, self.fonts.normal);
+            self.text(clip, (r.cx() - tw as f32 / 2.0) as i32, (r.cy() - th as f32 / 2.0) as i32, t, TEXT, self.fonts.normal);
+        }
+        // The board's name in the middle, with a dot while it has unsaved changes.
+        let dirty = self.is_dirty() && (self.has_content() || self.file_path.is_some());
+        let name = if dirty { format!("{}  \u{2022}", self.doc_name()) } else { self.doc_name() };
+        let left = l.titles.last().map_or(0.0, |r| r.x + r.w) + 16.0 * us;
+        let right = self.update_pill().map_or(self.w as f32, |(r, _)| r.x) - 16.0 * us;
+        let room = (right - left).min(self.w as f32 - 2.0 * left.max(self.w as f32 - right));
+        if room > 60.0 * us {
+            let n = self.fit_text(&name, room, self.fonts.normal);
+            let (tw, th) = self.text_size(&n, self.fonts.normal);
+            let x = (self.w as f32 - tw as f32) / 2.0;
+            self.text(clip, x as i32, (l.bar.cy() - th as f32 / 2.0) as i32, &n, TEXT_DIM, self.fonts.normal);
+        }
+    }
+
+    fn draw_menu_panel(&self, p: &mut Painter, clip: IRect, panel: FRect, items: &[MenuItem], rows: &[FRect], hot: impl Fn(usize) -> bool, open_sub: Option<usize>) {
+        let us = self.fonts.us;
+        p.shadow(panel, 8.0 * us, 14.0 * us, 0.45);
+        p.rrect(panel, 8.0 * us, PANEL, 1.0);
+        p.rrect_stroke(panel.inflate(-0.5), 8.0 * us, 1.0, BORDER, 0.9);
+        for (i, (it, r)) in items.iter().zip(rows).enumerate() {
+            if it.is_sep() {
+                let y = r.cy().round() as i32;
+                p.fill_rect(IRect::new((r.x + 8.0 * us) as i32, y, (r.x + r.w - 8.0 * us) as i32, y + 1), BORDER, 255);
+                continue;
+            }
+            let lit = it.enabled && (hot(i) || open_sub == Some(i));
+            if lit {
+                p.rrect(*r, 5.0 * us, ACCENT, 1.0);
+            }
+            let color = if !it.enabled { 0x5A5F68 } else if lit { 0xFFFFFF } else { TEXT };
+            let (_, th) = self.text_size(&it.label, self.fonts.normal);
+            let ty = (r.cy() - th as f32 / 2.0) as i32;
+            if it.checked {
+                let (cx, cy) = (r.x + 14.0 * us, r.cy());
+                p.polyline(&[(cx - 4.5 * us, cy), (cx - 1.5 * us, cy + 3.0 * us), (cx + 4.5 * us, cy - 3.5 * us)], 1.6 * us, color, 1.0);
+            }
+            self.text(clip, (r.x + 28.0 * us) as i32, ty, &it.label, color, self.fonts.normal);
+            if !it.sub.is_empty() {
+                let (cx, cy) = (r.x + r.w - 14.0 * us, r.cy());
+                p.polyline(&[(cx - 2.5 * us, cy - 4.5 * us), (cx + 2.0 * us, cy), (cx - 2.5 * us, cy + 4.5 * us)], 1.5 * us, color, 1.0);
+            } else if !it.keys.is_empty() {
+                let kw = self.text_size(it.keys, self.fonts.normal).0;
+                let kc = if lit { 0xFFFFFF } else if it.enabled { TEXT_DIM } else { 0x4A4E56 };
+                self.text(clip, (r.x + r.w - 12.0 * us) as i32 - kw, ty, it.keys, kc, self.fonts.normal);
+            }
+        }
+    }
+
+    fn draw_menus(&self, p: &mut Painter, clip: IRect, l: &MenuLayout) {
+        if let Some(d) = l.drop {
+            let hot = |i: usize| self.menu_hot == Some(MenuHit::Item(i));
+            self.draw_menu_panel(p, clip, d, &l.items, &l.rows, hot, if l.sub.is_some() { self.menu_sub } else { None });
+        }
+        if let Some(sp) = l.sub {
+            let hot = |i: usize| self.menu_hot == Some(MenuHit::SubItem(i));
+            self.draw_menu_panel(p, clip, sp, &l.sub_items, &l.sub_rows, hot, None);
+        }
+    }
+
     // ------------------------------------------------------------------ library
 
     /// Layout of the Library screen. The card under the mouse also gets its action buttons.
     pub fn lib_layout(&self) -> LibLayout {
         let us = self.fonts.us.max(0.5);
-        let header_h = (76.0 * us).round();
+        // Below the menu bar.
+        let t0 = self.layout().bar.h;
+        let header_h = t0 + (76.0 * us).round();
         let pad = (32.0 * us).round();
         let gap = (20.0 * us).round();
         let mut buttons: Vec<(LibAct, FRect, &'static str, bool)> = Vec::new();
         let bh = (32.0 * us).round();
-        let by = ((header_h - bh) / 2.0).round();
+        let by = (t0 + (header_h - t0 - bh) / 2.0).round();
         let close = FRect::new((self.w as f32 - pad - bh).round(), by, bh, bh);
         buttons.push((LibAct::Close, close, "\u{2715}", false));
         let mut right = close.x - 12.0 * us;
@@ -884,7 +1255,7 @@ impl App {
             if self.lib_items.is_empty() {
                 let cy = (self.h as f32 + l.header_h) / 2.0;
                 let t1 = "No boards yet";
-                let t2 = "Everything you draw is saved as a board and shows up here.";
+                let t2 = "Boards you save (Ctrl+S) show up here.";
                 let t3 = "Boards are .bpaint files - keep them in any folder, the Library remembers where they are.";
                 let (w1, h1) = self.text_size(t1, self.fonts.big);
                 self.text(area, (self.w - w1) / 2, (cy - 40.0 * us) as i32 - h1 / 2, t1, TEXT, self.fonts.big);
@@ -903,14 +1274,16 @@ impl App {
             }
         }
 
-        // Header.
-        let hr = IRect::new(0, 0, self.w, l.header_h as i32);
+        // Header (under the menu bar).
+        let t0 = self.layout().bar.h as i32;
+        let hr = IRect::new(0, t0, self.w, l.header_h as i32);
         if !hr.intersect(&clip).is_empty() {
             p.fill_rect(hr, 0x202125, 255);
             p.fill_rect(IRect::new(0, hr.y1 - 1, self.w, hr.y1), BORDER, 255);
             let pad = 32.0 * us;
             let (tw, th) = self.text_size("Library", self.fonts.big);
-            self.text(clip, pad as i32, ((l.header_h - th as f32) / 2.0) as i32, "Library", TEXT, self.fonts.big);
+            let mid = (t0 as f32 + l.header_h) / 2.0;
+            self.text(clip, pad as i32, (mid - th as f32 / 2.0) as i32, "Library", TEXT, self.fonts.big);
             let n = self.lib_items.len();
             let count = match n {
                 0 => String::new(),
@@ -918,7 +1291,7 @@ impl App {
                 _ => format!("{n} boards"),
             };
             let (_, ch) = self.text_size(&count, self.fonts.normal);
-            self.text(clip, (pad + tw as f32 + 14.0 * us) as i32, ((l.header_h - ch as f32) / 2.0 + 1.0) as i32, &count, TEXT_DIM, self.fonts.normal);
+            self.text(clip, (pad + tw as f32 + 14.0 * us) as i32, (mid - ch as f32 / 2.0 + 1.0) as i32, &count, TEXT_DIM, self.fonts.normal);
             for &(act, r, text, primary) in l.buttons.iter().take(3) {
                 let hover = self.lib_hover == Some(act);
                 let bg = match (primary, hover) {
@@ -1196,6 +1569,13 @@ impl App {
         } else {
             v.push((14, vec![]));
         }
+        v.push((self.menu_bar_hash(), vec![lay.bar.to_irect()]));
+        let ml = self.menu_layout();
+        let mut mr = Vec::new();
+        for r in [ml.drop, ml.sub].into_iter().flatten() {
+            mr.push(r.inflate(18.0 * us).to_irect());
+        }
+        v.push((self.menus_hash(&ml), mr));
         match self.ask_layout() {
             Some((card, _)) => v.push((hsh(("ask", card.to_irect(), us.to_bits())), vec![card.inflate(16.0 * us).to_irect()])),
             None => v.push((12, vec![])),
@@ -1285,15 +1665,6 @@ impl App {
             }
         }
 
-        if let Some((r, s)) = self.update_pill() {
-            if !r.inflate(14.0 * us).to_irect().intersect(&clip).is_empty() {
-                p.shadow(r, r.h / 2.0, 8.0 * us, 0.35);
-                p.rrect(r, r.h / 2.0, if self.update_hover { 0x5A82FF } else { ACCENT }, 1.0);
-                let (tw, th) = self.text_size(&s, self.fonts.bold);
-                self.text(clip, (r.cx() - tw as f32 / 2.0) as i32, (r.cy() - th as f32 / 2.0) as i32, &s, 0xFFFFFF, self.fonts.bold);
-            }
-        }
-
         if self.popup {
             self.draw_popup(&mut p, us, clip);
         }
@@ -1302,9 +1673,21 @@ impl App {
             self.draw_library(&mut p, clip);
         }
 
+        let ml = self.menu_layout();
+        self.draw_menu_bar(&mut p, clip, &ml);
+        if let Some((r, s)) = self.update_pill() {
+            if !r.inflate(14.0 * us).to_irect().intersect(&clip).is_empty() {
+                p.rrect(r, r.h / 2.0, if self.update_hover { 0x5A82FF } else { ACCENT }, 1.0);
+                let (tw, th) = self.text_size(&s, self.fonts.bold);
+                self.text(clip, (r.cx() - tw as f32 / 2.0) as i32, (r.cy() - th as f32 / 2.0) as i32, &s, 0xFFFFFF, self.fonts.bold);
+            }
+        }
+
         if self.help {
             self.draw_help(&mut p, &lay, clip);
         }
+
+        self.draw_menus(&mut p, clip, &ml);
 
         if self.settings_open {
             self.draw_settings(&mut p, us, clip);

@@ -36,7 +36,7 @@ use crate::canvas::*;
 use crate::gfx::*;
 use crate::platform::{self, wide, Image, Settings};
 use crate::render;
-use crate::ui::{SAction, UpdateState};
+use crate::ui::{MenuCmd, MenuHit, SAction, UpdateState};
 
 // ------------------------------------------------------------------ theme
 pub const BG: u32 = 0x1B1C1F;
@@ -215,12 +215,24 @@ pub enum Deferred {
     OpenBoard(PathBuf),
     /// The update is in place: save/ask about the board, then restart into the new version.
     RestartForUpdate,
+    /// Help > About.
+    About,
 }
 
 pub enum Out {
     Def,
     Ret(isize),
     Defer(Deferred, isize),
+}
+
+impl Out {
+    /// The deferred work, if any (for commands run from a menu).
+    fn deferred(self) -> Option<Deferred> {
+        match self {
+            Out::Defer(d, _) => Some(d),
+            _ => None,
+        }
+    }
 }
 
 pub struct Fonts {
@@ -321,6 +333,15 @@ pub struct App {
     pub lib_scroll: f32,
     pub lib_hover: Option<crate::ui::LibAct>,
     pub rename: Option<Rename>,
+    // Menu bar
+    /// Which menu is open (index into ui::MENUS).
+    pub menu_open: Option<usize>,
+    /// Row whose submenu is open.
+    pub menu_sub: Option<usize>,
+    /// Highlighted title or row (mouse or arrow keys).
+    pub menu_hot: Option<MenuHit>,
+    /// The left button went down on the menus; releasing it over a row runs it.
+    menu_press: bool,
     /// Set by mouse handlers for work that must run outside the window procedure's borrow.
     defer: Option<Deferred>,
     /// Restore a canvas kept by an older version and open it (after updating from it).
@@ -502,6 +523,10 @@ impl App {
             lib_scroll: 0.0,
             lib_hover: None,
             rename: None,
+            menu_open: None,
+            menu_sub: None,
+            menu_hot: None,
+            menu_press: false,
             defer: None,
             pending_restore: false,
             pending_open: None,
@@ -864,6 +889,15 @@ impl App {
     // -------------------------------------------------------------- messages
 
     pub fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Out {
+        let out = self.handle_msg(msg, wp, lp);
+        match (self.defer.take(), out) {
+            (Some(d), Out::Ret(v)) => Out::Defer(d, v),
+            (Some(d), Out::Def) => Out::Defer(d, 0),
+            (_, out) => out,
+        }
+    }
+
+    fn handle_msg(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Out {
         match msg {
             WM_PAINT => {
                 unsafe {
@@ -914,10 +948,7 @@ impl App {
                 self.mods = wp;
                 self.on_down(b, x, y);
                 self.apply_cursor();
-                match self.defer.take() {
-                    Some(d) => Out::Defer(d, 0),
-                    None => Out::Ret(0),
-                }
+                Out::Ret(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let (x, y) = lp_xy(lp);
@@ -965,6 +996,15 @@ impl App {
                 out
             }
             WM_KEYUP | WM_SYSKEYUP => self.on_key(wp as u16, false, msg == WM_SYSKEYUP, lp),
+            // Alt+letter that opened a menu: no "ding".
+            WM_SYSCHAR => {
+                let c = (wp as u8 as char).to_ascii_uppercase();
+                if self.menu_open.is_some() || crate::ui::MENUS.iter().any(|m| m.1 == c) {
+                    Out::Ret(0)
+                } else {
+                    Out::Def
+                }
+            }
             WM_TIMER => {
                 match wp {
                     TIP_TIMER => {
@@ -1187,6 +1227,34 @@ impl App {
             }
             return;
         }
+        if btn == 1 && self.update_pill().is_some_and(|(r, _)| r.contains(x, y)) {
+            self.close_menu();
+            self.drag = Drag::Swallow;
+            self.install_update();
+            return;
+        }
+        let mh = self.menu_hit(x, y);
+        if self.menu_open.is_some() || mh.is_some() {
+            self.drag = Drag::Swallow;
+            if self.rename.is_some() {
+                self.commit_rename();
+            }
+            match mh {
+                Some(MenuHit::Title(i)) if btn == 1 => {
+                    if self.menu_open == Some(i) {
+                        self.close_menu();
+                    } else {
+                        self.open_menu(i, false);
+                        self.menu_press = true;
+                    }
+                }
+                Some(MenuHit::Item(_) | MenuHit::SubItem(_) | MenuHit::Panel) => self.menu_press = btn == 1,
+                // A click anywhere else closes the menu (and does nothing else).
+                _ => self.close_menu(),
+            }
+            self.invalidate();
+            return;
+        }
         if self.lib_open {
             self.drag = Drag::Swallow;
             if self.rename.is_some() {
@@ -1199,11 +1267,6 @@ impl App {
                     self.lib_action(a);
                 }
             }
-            return;
-        }
-        if btn == 1 && self.update_pill().is_some_and(|(r, _)| r.contains(x, y)) {
-            self.drag = Drag::Swallow;
-            self.install_update();
             return;
         }
         if self.ask.is_some() {
@@ -1358,15 +1421,18 @@ impl App {
             unsafe { TrackMouseEvent(&mut t) };
             self.tracking = true;
         }
+        if matches!(self.drag, Drag::None) || self.menu_press {
+            self.menu_hover(x, y);
+        }
         if matches!(self.drag, Drag::None) {
             let sh = if self.settings_open { self.settings_hit(x, y) } else { None };
-            let uh = !self.lib_open && self.update_pill().is_some_and(|(r, _)| r.contains(x, y));
+            let uh = !self.settings_open && self.update_pill().is_some_and(|(r, _)| r.contains(x, y));
             if sh != self.settings_hover || uh != self.update_hover {
                 self.settings_hover = sh;
                 self.update_hover = uh;
             }
             self.lib_hover = if self.lib_open && !self.settings_open { self.lib_hit(x, y) } else { None };
-            let h = if self.settings_open || self.lib_open { None } else { self.hit_ui(x, y) };
+            let h = if self.settings_open || self.lib_open || self.menu_open.is_some() { None } else { self.hit_ui(x, y) };
             if h != self.hover {
                 self.hover = h;
                 self.tooltip = None;
@@ -1449,6 +1515,13 @@ impl App {
 
     fn on_up(&mut self, btn: u8, x: i32, y: i32) {
         self.mouse = (x, y);
+        if btn == 1 && std::mem::take(&mut self.menu_press) {
+            match self.menu_hit(x, y) {
+                Some(MenuHit::Item(i)) => self.menu_run(i, false),
+                Some(MenuHit::SubItem(i)) => self.menu_run(i, true),
+                _ => {}
+            }
+        }
         if matches!(self.drag, Drag::None) {
             unsafe { ReleaseCapture() };
             return;
@@ -1649,6 +1722,9 @@ impl App {
         }
         let ctrl = key_down(VK_CONTROL);
         let shift = key_down(VK_SHIFT);
+        if let Some(out) = self.menu_key(vk, ctrl, sys || key_down(VK_MENU)) {
+            return out;
+        }
         if sys && vk != VK_MENU && vk != VK_F10 {
             return Out::Def; // Alt+F4 etc.
         }
@@ -1666,6 +1742,7 @@ impl App {
                 'X' => return self.copy(true, false),
                 'V' => return self.paste(),
                 'A' => self.select_all(),
+                'D' => self.deselect(),
                 'S' => return Out::Defer(Deferred::Save(shift), 0),
                 'E' => return Out::Defer(Deferred::Export, 0),
                 'O' => return Out::Defer(Deferred::Open, 0),
@@ -1693,7 +1770,9 @@ impl App {
             VK_OEM_2 | VK_DIVIDE => return self.open_ask(),
             VK_ESCAPE => {
                 self.toast = None;
-                if self.settings_open {
+                if self.menu_open.is_some() {
+                    self.close_menu();
+                } else if self.settings_open {
                     self.settings_open = false;
                 } else if self.lib_open {
                     self.close_library();
@@ -2256,6 +2335,7 @@ impl App {
     // -------------------------------------------------------------- settings, sign-in, updates
 
     pub fn open_settings(&mut self) {
+        self.close_menu();
         self.settings_open = true;
         self.help = false;
         self.popup = false;
@@ -2391,6 +2471,294 @@ impl App {
                 crate::bg::post(win, crate::bg::Event::Release(crate::update::check(), false));
             }
         });
+    }
+
+    /// UI snapshot tests (with --startup-test): set up what the picture should show.
+    /// BP_SNAPSHOT_MOUSE=x,y puts the mouse there, BP_SNAPSHOT_LIBRARY=1 shows the Library,
+    /// BP_SNAPSHOT_MENU=n opens menu n (File = 0).
+    pub fn snapshot_setup(&mut self) {
+        if let Some((x, y)) = std::env::var("BP_SNAPSHOT_MOUSE").ok().and_then(|m| {
+            let (x, y) = m.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        }) {
+            self.mouse = (x, y);
+        }
+        if std::env::var_os("BP_SNAPSHOT_LIBRARY").is_some() {
+            self.open_library();
+        }
+        if let Some(i) = std::env::var("BP_SNAPSHOT_MENU").ok().and_then(|m| m.parse::<usize>().ok()) {
+            self.open_menu(i.min(crate::ui::MENUS.len() - 1), false);
+            let (x, y) = self.mouse;
+            self.menu_hover(x, y);
+        }
+    }
+
+    // -------------------------------------------------------------- menu bar
+
+    fn open_menu(&mut self, i: usize, keyboard: bool) {
+        self.close_ask();
+        self.popup = false;
+        self.tooltip = None;
+        self.hover = None;
+        self.menu_open = Some(i);
+        self.menu_sub = None;
+        // From the keyboard, highlight the first row that can be chosen.
+        self.menu_hot = if keyboard {
+            self.menu_items(i).iter().position(|it| it.enabled && !it.is_sep()).map(MenuHit::Item)
+        } else {
+            Some(MenuHit::Title(i))
+        };
+        self.apply_cursor();
+        self.invalidate();
+    }
+
+    pub fn close_menu(&mut self) {
+        if self.menu_open.is_some() || self.menu_hot.is_some() {
+            self.menu_open = None;
+            self.menu_sub = None;
+            self.menu_hot = None;
+            self.menu_press = false;
+            self.invalidate();
+        }
+    }
+
+    /// Mouse over the menu bar / menus: highlight, switch between open menus, open submenus.
+    fn menu_hover(&mut self, x: i32, y: i32) {
+        let hit = self.menu_hit(x, y);
+        let before = (self.menu_open, self.menu_sub, self.menu_hot);
+        match hit {
+            Some(MenuHit::Title(i)) if self.menu_open.is_some() && self.menu_open != Some(i) => self.open_menu(i, false),
+            Some(MenuHit::Item(i)) => {
+                let has_sub = self.menu_open.map(|m| self.menu_items(m)).and_then(|it| it.get(i).map(|r| !r.sub.is_empty() && r.enabled)).unwrap_or(false);
+                self.menu_sub = if has_sub { Some(i) } else { None };
+            }
+            _ => {}
+        }
+        // (The open submenu's parent row stays lit by itself; see ui::draw_menus.)
+        self.menu_hot = match hit {
+            Some(h @ (MenuHit::Title(_) | MenuHit::Item(_) | MenuHit::SubItem(_))) => Some(h),
+            _ => None,
+        };
+        if (self.menu_open, self.menu_sub, self.menu_hot) != before {
+            self.invalidate();
+        }
+    }
+
+    /// Run row `i` of the open menu (or of its submenu).
+    fn menu_run(&mut self, i: usize, sub: bool) {
+        let l = self.menu_layout();
+        let item = if sub { l.sub_items.get(i) } else { l.items.get(i) };
+        let Some(item) = item.filter(|it| it.actionable()) else { return };
+        let cmd = item.cmd.unwrap();
+        self.close_menu();
+        self.run_command(cmd);
+    }
+
+    /// Menu keys: Alt+F/E/V/A/H (or F10) open menus; arrows, Enter and Esc work in them.
+    fn menu_key(&mut self, vk: u16, ctrl: bool, alt: bool) -> Option<Out> {
+        if self.settings_open || self.ask.is_some() {
+            return None;
+        }
+        let letter = (vk as u8 as char).to_ascii_uppercase();
+        let mnemonic = crate::ui::MENUS.iter().position(|m| m.1 == letter && vk < 0x80);
+        let Some(open) = self.menu_open else {
+            if alt && !ctrl {
+                if let Some(i) = mnemonic {
+                    self.open_menu(i, true);
+                    return Some(Out::Ret(0));
+                }
+            }
+            if vk == VK_F10 && !ctrl {
+                self.open_menu(0, true);
+                return Some(Out::Ret(0));
+            }
+            return None;
+        };
+        if ctrl {
+            // A shortcut: close the menu and let it run.
+            self.close_menu();
+            return None;
+        }
+        let in_sub = matches!(self.menu_hot, Some(MenuHit::SubItem(_)));
+        let l = self.menu_layout();
+        let list = if in_sub { &l.sub_items } else { &l.items };
+        let pos = match self.menu_hot {
+            Some(MenuHit::Item(i)) if !in_sub => Some(i),
+            Some(MenuHit::SubItem(i)) if in_sub => Some(i),
+            _ => None,
+        };
+        let step = |from: Option<usize>, dir: isize| -> Option<usize> {
+            let n = list.len() as isize;
+            let mut i = from.map_or(if dir > 0 { -1 } else { n }, |p| p as isize);
+            for _ in 0..n {
+                i = (i + dir).rem_euclid(n);
+                if list[i as usize].enabled && !list[i as usize].is_sep() {
+                    return Some(i as usize);
+                }
+            }
+            None
+        };
+        let wrap = |i: usize, d: isize| (i as isize + d).rem_euclid(crate::ui::MENUS.len() as isize) as usize;
+        let hot = |i: usize| if in_sub { MenuHit::SubItem(i) } else { MenuHit::Item(i) };
+        match vk {
+            VK_ESCAPE => {
+                if in_sub {
+                    self.menu_hot = self.menu_sub.map(MenuHit::Item);
+                    self.menu_sub = None;
+                } else {
+                    self.close_menu();
+                }
+            }
+            VK_DOWN | VK_UP => self.menu_hot = step(pos, if vk == VK_DOWN { 1 } else { -1 }).map(hot).or(self.menu_hot),
+            VK_RIGHT => match pos.and_then(|p| l.items.get(p)).filter(|it| !in_sub && !it.sub.is_empty() && it.enabled) {
+                Some(it) => {
+                    self.menu_sub = pos;
+                    self.menu_hot = it.sub.iter().position(|s| s.enabled).map(MenuHit::SubItem);
+                }
+                None => self.open_menu(wrap(open, 1), true),
+            },
+            VK_LEFT => {
+                if in_sub {
+                    self.menu_hot = self.menu_sub.map(MenuHit::Item);
+                    self.menu_sub = None;
+                } else {
+                    self.open_menu(wrap(open, -1), true);
+                }
+            }
+            VK_RETURN | VK_SPACE => {
+                if let Some(p) = pos {
+                    if !in_sub && l.items.get(p).is_some_and(|it| !it.sub.is_empty()) {
+                        return self.menu_key(VK_RIGHT, false, false);
+                    }
+                    self.menu_run(p, in_sub);
+                }
+            }
+            VK_MENU | VK_SHIFT => {}
+            _ => match mnemonic {
+                Some(i) if alt => self.open_menu(i, true),
+                _ => {}
+            },
+        }
+        self.invalidate();
+        Some(Out::Ret(0))
+    }
+
+    /// What a menu row does (most of it is the same as a shortcut or toolbar button).
+    fn run_command(&mut self, cmd: MenuCmd) {
+        use crate::settings::Provider;
+        let center = (self.w / 2, self.h / 2);
+        let out = match cmd {
+            MenuCmd::NewBoard => Some(Deferred::New),
+            MenuCmd::Open => Some(Deferred::Open),
+            MenuCmd::Recent(i) => self.library.sorted().get(i).map(|e| Deferred::OpenBoard(e.path.clone())),
+            MenuCmd::Library => {
+                if !self.lib_open {
+                    self.open_library();
+                }
+                None
+            }
+            MenuCmd::Save => Some(Deferred::Save(false)),
+            MenuCmd::SaveAs => Some(Deferred::Save(true)),
+            MenuCmd::Export => Some(Deferred::Export),
+            MenuCmd::ShowInFolder => {
+                if let Some(p) = &self.file_path {
+                    platform::show_in_folder(p);
+                }
+                None
+            }
+            MenuCmd::Settings | MenuCmd::AiAccounts => {
+                self.open_settings();
+                None
+            }
+            MenuCmd::Exit => Some(Deferred::Close),
+            MenuCmd::Undo => {
+                self.undo();
+                None
+            }
+            MenuCmd::Redo => {
+                self.redo();
+                None
+            }
+            MenuCmd::Cut => self.copy(true, false).deferred(),
+            MenuCmd::Copy => self.copy(false, false).deferred(),
+            MenuCmd::CopyTransparent => self.copy(false, true).deferred(),
+            MenuCmd::Paste => self.paste().deferred(),
+            MenuCmd::Delete => {
+                self.delete_selection();
+                None
+            }
+            MenuCmd::SelectAll => {
+                self.select_all();
+                None
+            }
+            MenuCmd::Deselect => {
+                self.deselect();
+                None
+            }
+            MenuCmd::ZoomIn => {
+                self.zoom_at(1.25, center.0, center.1);
+                None
+            }
+            MenuCmd::ZoomOut => {
+                self.zoom_at(0.8, center.0, center.1);
+                None
+            }
+            MenuCmd::ActualSize => {
+                self.set_zoom_center(1.0);
+                None
+            }
+            MenuCmd::FitAll => {
+                self.fit_all();
+                None
+            }
+            MenuCmd::ResetView => {
+                (self.zoom, self.ox, self.oy) = (1.0, 0.0, 0.0);
+                None
+            }
+            MenuCmd::ToggleGrid => {
+                self.grid = !self.grid;
+                self.save_settings();
+                None
+            }
+            MenuCmd::Evaluate => self.evaluate_selection().deferred(),
+            MenuCmd::Ask => self.open_ask().deferred(),
+            MenuCmd::UseClaude | MenuCmd::UseChatGPT => {
+                self.provider = if cmd == MenuCmd::UseClaude { Provider::Claude } else { Provider::OpenAI };
+                self.save_settings();
+                self.show_toast(format!("{} will answer = and /.", self.ai_label()), false);
+                None
+            }
+            MenuCmd::Shortcuts => {
+                self.help = true;
+                None
+            }
+            MenuCmd::CheckUpdates => {
+                self.open_settings();
+                self.check_updates(true);
+                None
+            }
+            MenuCmd::WhatsNew => {
+                platform::open_url(&format!("{}/releases", crate::update::repo_url()));
+                None
+            }
+            MenuCmd::Github => {
+                platform::open_url(&crate::update::repo_url());
+                None
+            }
+            MenuCmd::About => Some(Deferred::About),
+        };
+        if let Some(d) = out {
+            self.defer = Some(d);
+        }
+        self.invalidate();
+    }
+
+    fn deselect(&mut self) {
+        if !self.is_drawing() {
+            self.commit_floating();
+            self.sel = None;
+            self.invalidate();
+        }
     }
 
     // -------------------------------------------------------------- library screen
@@ -2653,18 +3021,16 @@ impl App {
         Ok(())
     }
 
-    /// Save unsaved changes: to the board's file, or (for a new board with drawings) to a new
-    /// file in Documents\BetterPaint. Nothing happens if there is nothing new to save.
+    /// Save unsaved changes to the board's file. A board that was never saved has no file yet,
+    /// so nothing happens (it gets one when the user picks a place with Save).
     pub fn autosave_now(&mut self) -> Result<(), String> {
         if self.is_drawing() || !self.is_dirty() {
             return Ok(());
         }
-        let path = match &self.file_path {
-            Some(p) => p.clone(),
-            None if self.has_content() => crate::board::unused_path(&platform::boards_dir(), "Board"),
-            None => return Ok(()),
-        };
-        self.save_board_to(&path)
+        match self.file_path.clone() {
+            Some(p) => self.save_board_to(&p),
+            None => Ok(()),
+        }
     }
 
     /// Replace the current board with the one in `path` (the caller saves the current one first).

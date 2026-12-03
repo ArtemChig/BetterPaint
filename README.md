@@ -36,9 +36,21 @@ You only download once. BetterPaint checks this repository for new releases; whe
 
 Every board is a `.bpaint` file — like Photoshop's `.psd`, it can live in any folder, and BetterPaint remembers where.
 
-- **A fresh board every time you open BetterPaint.** Your work is saved automatically (into `Documents/BetterPaint` until you give it a place of your own), so there are no "save?" prompts. Prefer prompts? Turn autosave off in Settings.
+- **A fresh board every time you open BetterPaint.** The first `Ctrl+S` asks where to save it, like Photoshop; after that, changes are saved to that file automatically. Leaving a board you never saved asks whether to save it. Prefer to save by hand? Turn autosave off in Settings.
 - **The Library** (grid button on the toolbar, or `Ctrl+L`) shows all your boards with previews and when you last opened them. Click one to open it; hover to **Rename** it, show it in its **Folder**, or **Delete** it (to the Recycle Bin / Trash).
 - `Ctrl+S` saves, `Ctrl+Shift+S` saves the board somewhere else, `Ctrl+O` opens a board (or pulls an image onto the current one), `Ctrl+E` exports a PNG. On Windows, double-clicking a `.bpaint` file opens it.
+
+## Menus
+
+Like Photoshop, everything is also in the menu bar at the top:
+
+- **File** — New Board, Open, Open Recent, Library, Save, Save As, Export as PNG, Show in Folder, Settings, Exit
+- **Edit** — Undo, Redo, Cut, Copy, Copy with Transparency, Paste, Delete, Select All, Deselect
+- **View** — Zoom In/Out, Actual Size, Fit Everything, Back to the Start, Grid
+- **AI** — Evaluate Selection, Ask About Selection, answer with Claude or ChatGPT, sign-in and API keys
+- **Help** — Keyboard Shortcuts, Check for Updates, What's New, GitHub, About
+
+Open them with the mouse or with `Alt+F` / `E` / `V` / `A` / `H` (`⌥` on a Mac), then use the arrow keys and `Enter`.
 
 ## Why it's better than Paint for math
 
@@ -82,13 +94,14 @@ On a Mac, read `Ctrl` as `⌘` and `Alt` as `⌥`.
 | Middle-drag | Pan (or hold `Space` and drag) |
 | `Ctrl+V` / `Ctrl+C` / `Ctrl+X` | Paste image / copy / cut selection (copies look like the canvas) |
 | `Ctrl+Shift+C` | Copy the selection with a transparent background |
-| `Ctrl+A`, `Delete` | Select everything, delete selection |
+| `Ctrl+A` / `Ctrl+D`, `Delete` | Select everything / deselect, delete selection |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+L` | Library of all your boards |
 | `Ctrl+N` / `Ctrl+O` | New board / open a board or image |
-| `Ctrl+S` / `Ctrl+Shift+S` | Save the board / save it somewhere else |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save the board (asks where the first time) / save it somewhere else |
 | `Ctrl+E` | Export as PNG |
 | `Ctrl+,` | Settings |
+| `Alt+F` `E` `V` `A` `H` | Open a menu (arrows and `Enter` to choose) |
 | `F1` | All shortcuts |
 
 ## Build from source

@@ -174,27 +174,40 @@ pub(crate) fn run_deferred(hwnd: HWND, d: Deferred) {
             }
         }
         Deferred::Message(s) => platform::error_box(hwnd, &s),
+        Deferred::About => platform::info_box(
+            hwnd,
+            &format!(
+                "BetterPaint {}
+
+A better Paint for solving math problems, with your Claude or ChatGPT built in.
+
+{}",
+                update::current_version(),
+                update::repo_url()
+            ),
+        ),
     }
     with_app(|a| a.invalidate());
 }
 
-/// Before leaving the current board (new board, other board, close, update): save it
-/// automatically, or with autosave off, ask like Paint. Returns false to stay.
+/// Before leaving the current board (new board, other board, close, update): a board that has
+/// a file is saved automatically (unless autosave is off); otherwise ask like Paint/Photoshop.
+/// Returns false to stay.
 fn confirm_leave(hwnd: HWND) -> bool {
-    let Some((autosave, need, name)) = with_app(|a| (a.autosave, a.needs_save_prompt(), a.doc_name())) else { return true };
-    if autosave {
-        match with_app(|a| a.autosave_now()) {
-            Some(Err(e)) => platform::confirm(hwnd, &format!("Couldn't save this board ({e}).\n\nContinue anyway? Unsaved changes will be lost.")),
-            _ => true,
+    let Some((autosave, has_file)) = with_app(|a| (a.autosave, a.file_path.is_some())) else { return true };
+    if autosave && has_file {
+        if let Some(Err(e)) = with_app(|a| a.autosave_now()) {
+            return platform::confirm(hwnd, &format!("Couldn't save this board ({e}).\n\nContinue anyway? Unsaved changes will be lost."));
         }
-    } else if !need {
-        true
-    } else {
-        match platform::ask_save(hwnd, &name) {
-            Answer::Yes => save_flow(hwnd, false),
-            Answer::No => true,
-            Answer::Cancel => false,
-        }
+    }
+    let Some((need, name)) = with_app(|a| (a.needs_save_prompt(), a.doc_name())) else { return true };
+    if !need {
+        return true;
+    }
+    match platform::ask_save(hwnd, &name) {
+        Answer::Yes => save_flow(hwnd, false),
+        Answer::No => true,
+        Answer::Cancel => false,
     }
 }
 
@@ -212,9 +225,9 @@ fn open_board_flow(hwnd: HWND, p: PathBuf) {
 
 /// Ctrl+S (or Ctrl+Shift+S with `choose`): save the board as a .bpaint file.
 fn save_flow(hwnd: HWND, choose: bool) -> bool {
-    let Some((has, path, name, autosave)) = with_app(|a| {
+    let Some((has, path, name)) = with_app(|a| {
         a.commit_floating();
-        (a.has_content(), a.file_path.clone(), a.doc_name(), a.autosave)
+        (a.has_content(), a.file_path.clone(), a.doc_name())
     }) else {
         return false;
     };
@@ -224,12 +237,20 @@ fn save_flow(hwnd: HWND, choose: bool) -> bool {
     }
     let target = match (choose, path) {
         (false, Some(p)) => p,
-        // New board with autosave on: it gets a file in Documents\BetterPaint (rename it in the Library).
-        (false, None) if autosave => board::unused_path(&platform::boards_dir(), "Board"),
-        _ => match platform::save_board_dialog(hwnd, &name, &platform::boards_dir()) {
-            Some(p) => p,
-            None => return false,
-        },
+        // Never saved (or Save As): ask where, starting in Documents\BetterPaint (or next to
+        // the board's current file).
+        (_, current) => {
+            let dir = current.as_deref().and_then(|p| p.parent()).map(|d| d.to_path_buf()).unwrap_or_else(platform::boards_dir);
+            let suggested = if current.is_some() {
+                name
+            } else {
+                board::name_of(&board::unused_path(&platform::boards_dir(), "Board"))
+            };
+            match platform::save_board_dialog(hwnd, &suggested, &dir) {
+                Some(p) => p,
+                None => return false,
+            }
+        }
     };
     match with_app(|a| a.save_board_to(&target)) {
         Some(Ok(())) => {
@@ -419,17 +440,8 @@ fn main() {
         let mut app = App::new(hwnd, &settings);
         app.startup_test = startup_test;
         APP.with(|c| *c.borrow_mut() = Some(app));
-        if testing && std::env::var_os("BP_SNAPSHOT_LIBRARY").is_some() {
-            // UI snapshot test: show the Library, optionally with the mouse over a card.
-            with_app(|a| {
-                if let Some((x, y)) = std::env::var("BP_SNAPSHOT_MOUSE").ok().and_then(|m| {
-                    let (x, y) = m.split_once(',')?;
-                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-                }) {
-                    a.mouse = (x, y);
-                }
-                a.open_library();
-            });
+        if testing {
+            with_app(|a| a.snapshot_setup());
         }
 
         let mut wp: WINDOWPLACEMENT = std::mem::zeroed();

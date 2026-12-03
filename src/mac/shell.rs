@@ -199,16 +199,8 @@ impl Shell {
         let mut app = App::new(main_hwnd(), &self.settings);
         app.startup_test = self.startup_test.take();
         crate::set_app(app);
-        if testing && std::env::var_os("BP_SNAPSHOT_LIBRARY").is_some() {
-            crate::with_app(|a| {
-                if let Some((x, y)) = std::env::var("BP_SNAPSHOT_MOUSE").ok().and_then(|m| {
-                    let (x, y) = m.split_once(',')?;
-                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-                }) {
-                    a.mouse = (x, y);
-                }
-                a.open_library();
-            });
+        if testing {
+            crate::with_app(|a| a.snapshot_setup());
         }
         if !testing {
             // Always start on a fresh board; open a board/image given on the command line, and

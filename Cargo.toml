@@ -1,6 +1,6 @@
 [package]
 name = "betterpaint"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "BetterPaint - a better Paint for solving math problems, for Windows and macOS"
 
