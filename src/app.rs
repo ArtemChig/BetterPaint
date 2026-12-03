@@ -5,21 +5,29 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::time::Instant;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteObject, EndPaint, GdiFlush, GetDC,
-    InvalidateRect, ReleaseDC, SelectObject, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    InvalidateRect, ReleaseDC, ScreenToClient, SelectObject, ValidateRect, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
     HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE,
     VK_DOWN, VK_ESCAPE, VK_F1, VK_F10, VK_HOME, VK_LEFT, VK_MENU, VK_OEM_4, VK_OEM_6, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_ADD,
     VK_DIVIDE, VK_OEM_2, SetFocus,
     VK_SUBTRACT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryPoint, HDROP};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+#[cfg(target_os = "macos")]
+use crate::mac::w32::*;
 
 /// Defined in Win32_UI_Controls, which we don't otherwise need.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -58,6 +66,8 @@ pub const WM_APP_OPEN: u32 = WM_APP + 1;
 const TIP_TIMER: usize = 1;
 const SPIN_TIMER: usize = 2;
 const TOAST_TIMER: usize = 3;
+/// Saves the board every minute while autosave is on and there are unsaved changes.
+const AUTOSAVE_TIMER: usize = 4;
 /// Color of answers written by "evaluate" (=).
 pub const ANSWER: u32 = 0x4ADE80;
 
@@ -97,7 +107,15 @@ pub struct AnswerCard {
     pub scroll: f32,
 }
 
+/// Posted by an edit box (lParam = the box): wParam 1 = Enter, 0 = Esc.
 pub const WM_APP_ASK: u32 = WM_APP + 5;
+
+/// A board being renamed in the Library (a native edit box over its name).
+pub struct Rename {
+    pub path: PathBuf,
+    pub edit: HWND,
+    placed: Option<IRect>,
+}
 /// Background of the question input box.
 pub const INPUT_BG: u32 = 0x1C1D21;
 
@@ -108,11 +126,11 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     let shift = GetKeyState(VK_SHIFT as i32) < 0;
     match msg {
         WM_KEYDOWN if wp == VK_RETURN as usize && !shift => {
-            PostMessageW(GetParent(hwnd), WM_APP_ASK, 1, 0);
+            PostMessageW(GetParent(hwnd), WM_APP_ASK, 1, hwnd as isize);
             return 0;
         }
         WM_KEYDOWN if wp == VK_ESCAPE as usize => {
-            PostMessageW(GetParent(hwnd), WM_APP_ASK, 0, 0);
+            PostMessageW(GetParent(hwnd), WM_APP_ASK, 0, hwnd as isize);
             return 0;
         }
         WM_CHAR if (wp == 13 && !shift) || wp == 27 => return 0,
@@ -160,6 +178,7 @@ pub enum UiItem {
     Grid,
     Help,
     Settings,
+    Library,
 }
 
 pub struct Floating {
@@ -190,8 +209,12 @@ pub enum Deferred {
     Close,
     SetPos(RECT),
     Message(String),
-    /// Close without asking (the canvas was already kept), e.g. to restart after an update.
-    Exit,
+    /// Export the board as PNG.
+    Export,
+    /// Switch to this board file (saving or asking about the current one first).
+    OpenBoard(PathBuf),
+    /// The update is in place: save/ask about the board, then restart into the new version.
+    RestartForUpdate,
 }
 
 pub enum Out {
@@ -273,19 +296,34 @@ pub struct App {
     pub settings_open: bool,
     pub settings_hover: Option<SAction>,
     pub update_hover: bool,
-    pub keep_canvas: bool,
+    pub autosave: bool,
     pub auto_update: bool,
+    pub provider: crate::settings::Provider,
     pub use_claude_code: bool,
+    pub use_codex: bool,
     install_prompt: bool,
     // AI sign-in state
-    pub claude: Option<crate::ai::ClaudeStatus>,
+    pub claude: Option<crate::ai::CliStatus>,
     pub claude_checking: bool,
+    pub codex: Option<crate::ai::CliStatus>,
+    pub codex_checking: bool,
+    /// Anthropic API key.
     pub api_key: Option<String>,
-    api_key_loaded: bool,
+    pub openai_key: Option<String>,
+    keys_loaded: bool,
     pub key_busy: bool,
     // Updates
     pub update: UpdateState,
-    /// Restore the kept canvas once the window is up.
+    // Boards and the Library
+    pub library: crate::library::Library,
+    pub lib_open: bool,
+    pub lib_items: Vec<crate::ui::LibItem>,
+    pub lib_scroll: f32,
+    pub lib_hover: Option<crate::ui::LibAct>,
+    pub rename: Option<Rename>,
+    /// Set by mouse handlers for work that must run outside the window procedure's borrow.
+    defer: Option<Deferred>,
+    /// Restore a canvas kept by an older version and open it (after updating from it).
     pub pending_restore: bool,
     pub pending_open: Option<PathBuf>,
     title_state: Option<(Option<PathBuf>, bool)>,
@@ -443,16 +481,28 @@ impl App {
             settings_open: false,
             settings_hover: None,
             update_hover: false,
-            keep_canvas: s.keep_canvas,
+            autosave: s.autosave,
             auto_update: s.auto_update,
+            provider: s.provider,
             use_claude_code: s.use_claude_code,
+            use_codex: s.use_codex,
             install_prompt: s.install_prompt,
             claude: None,
             claude_checking: false,
+            codex: None,
+            codex_checking: false,
             api_key: None,
-            api_key_loaded: false,
+            openai_key: None,
+            keys_loaded: false,
             key_busy: false,
             update: UpdateState::Idle,
+            library: crate::library::Library::load(),
+            lib_open: false,
+            lib_items: Vec::new(),
+            lib_scroll: 0.0,
+            lib_hover: None,
+            rename: None,
+            defer: None,
             pending_restore: false,
             pending_open: None,
             title_state: None,
@@ -633,7 +683,7 @@ impl App {
     }
 
     pub fn doc_name(&self) -> String {
-        self.file_path.as_deref().map(platform::file_name).unwrap_or_else(|| "Untitled".into())
+        self.file_path.as_deref().map(crate::board::name_of).unwrap_or_else(|| "Untitled board".into())
     }
 
     pub fn can_undo(&self) -> bool {
@@ -641,6 +691,11 @@ impl App {
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// Nothing in progress that a background autosave could disturb.
+    fn drag_idle(&self) -> bool {
+        matches!(self.drag, Drag::None) && self.floating.is_none() && self.ask.is_none()
     }
 
     fn ctrl(&self) -> bool {
@@ -692,6 +747,7 @@ impl App {
         }
         self.ensure_fonts();
         self.place_ask();
+        self.place_rename();
         let screen = IRect::new(0, 0, self.w, self.h);
         let mut rects: Vec<IRect> = Vec::new();
         let mut full = false;
@@ -773,6 +829,13 @@ impl App {
         self.update_title();
     }
 
+    /// Save what the window shows as a PNG (for tests that check the UI without driving it).
+    fn snapshot(&self, path: &Path) {
+        let n = (self.w * self.h) as usize;
+        let px: Vec<u32> = unsafe { std::slice::from_raw_parts(self.dib_px, n) }.iter().map(|p| p | 0xFF00_0000).collect();
+        let _ = platform::save_png(path, self.w, self.h, &px);
+    }
+
     fn present_now(&mut self) {
         unsafe {
             let hdc = GetDC(self.hwnd);
@@ -815,7 +878,12 @@ impl App {
                     self.frame(hdc, Some(IRect::new(rc.left, rc.top, rc.right, rc.bottom)));
                     ReleaseDC(self.hwnd, hdc);
                 }
-                if let Some(p) = self.startup_test.take() {
+                // Snapshot tests of the Library wait for the previews to load.
+                let waiting = self.lib_open && self.lib_items.iter().any(|i| !i.loaded);
+                if let Some(p) = self.startup_test.take_if(|_| !waiting) {
+                    if let Some(out) = std::env::var_os("BP_SNAPSHOT") {
+                        self.snapshot(Path::new(&out));
+                    }
                     let ms = crate::ms_since_process_start();
                     let _ = std::fs::write(p, format!("{ms:.1}"));
                     unsafe { PostQuitMessage(0) };
@@ -846,7 +914,10 @@ impl App {
                 self.mods = wp;
                 self.on_down(b, x, y);
                 self.apply_cursor();
-                Out::Ret(0)
+                match self.defer.take() {
+                    Some(d) => Out::Defer(d, 0),
+                    None => Out::Ret(0),
+                }
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 let (x, y) = lp_xy(lp);
@@ -862,7 +933,7 @@ impl App {
                 let delta = ((wp >> 16) & 0xFFFF) as i16 as i32;
                 let (sx, sy) = lp_xy(lp);
                 let mut pt = POINT { x: sx, y: sy };
-                unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt) };
+                unsafe { ScreenToClient(self.hwnd, &mut pt) };
                 self.mods = wp & 0xFFFF;
                 self.on_wheel(delta, msg == WM_MOUSEHWHEEL, pt.x, pt.y);
                 if self.mouse_in {
@@ -915,13 +986,26 @@ impl App {
                         self.toast = None;
                         self.invalidate();
                     }
+                    AUTOSAVE_TIMER => {
+                        if self.autosave && self.drag_idle() {
+                            if let Err(e) = self.autosave_now() {
+                                self.show_toast(format!("Autosave failed: {e}"), true);
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 Out::Ret(0)
             }
             crate::bg::WM_APP_BG => self.receive_bg(),
             WM_APP_ASK => {
-                if wp == 1 {
+                if self.rename.as_ref().is_some_and(|r| r.edit as isize == lp) {
+                    if wp == 1 {
+                        self.commit_rename();
+                    } else {
+                        self.cancel_rename();
+                    }
+                } else if wp == 1 {
                     self.submit_ask();
                 } else {
                     self.close_ask();
@@ -962,6 +1046,9 @@ impl App {
                     DragQueryPoint(hdrop, &mut pt);
                     DragFinish(hdrop);
                 }
+                if let Some(b) = files.iter().find(|f| crate::board::is_board_path(f)) {
+                    return Out::Defer(Deferred::OpenBoard(b.clone()), 0);
+                }
                 if let Some(p) = platform::first_image(&files) {
                     match platform::load_image_file(&p) {
                         Ok(img) => self.place_image(img, Some((pt.x, pt.y))),
@@ -971,15 +1058,21 @@ impl App {
                 Out::Ret(0)
             }
             WM_APP_OPEN => {
-                if std::mem::take(&mut self.pending_restore) {
-                    self.restore_session();
-                }
+                // Canvases kept by older versions move into the Library (opened if we just updated).
+                let open_recovered = std::mem::take(&mut self.pending_restore);
+                self.migrate_kept_canvas(open_recovered);
                 if let Some(p) = self.pending_open.take() {
-                    let as_doc = !self.has_content();
-                    if let Err(e) = self.open_path(p, as_doc) {
+                    let res = if crate::board::is_board_path(&p) {
+                        self.open_board(&p)
+                    } else {
+                        let as_doc = !self.has_content();
+                        self.open_path(p, as_doc)
+                    };
+                    if let Err(e) = res {
                         return Out::Defer(Deferred::Message(e), 0);
                     }
                 }
+                unsafe { SetTimer(self.hwnd, AUTOSAVE_TIMER, 60_000, None) };
                 Out::Ret(0)
             }
             WM_CLOSE => Out::Defer(Deferred::Close, 0),
@@ -1001,7 +1094,7 @@ impl App {
             Drag::Stroke { r, .. } => (*r * 2.0) as f32,
             Drag::Shape { .. } => self.brush,
             Drag::None => {
-                if self.help || self.popup || self.settings_open || self.space || self.over_ui(x, y) {
+                if self.help || self.popup || self.settings_open || self.lib_open || self.space || self.over_ui(x, y) {
                     return None;
                 }
                 match self.tool {
@@ -1026,8 +1119,9 @@ impl App {
             Drag::Stroke { .. } | Drag::Shape { .. } => return self.brush_radius().map_or(Cur::Sys(IDC_CROSS), ring),
             Drag::None => {}
         }
-        if self.help || self.popup || self.settings_open || self.over_ui(x, y) {
-            return Cur::Sys(if self.update_hover || self.settings_hover.is_some() { IDC_HAND } else { IDC_ARROW });
+        if self.help || self.popup || self.settings_open || self.lib_open || self.over_ui(x, y) {
+            let hand = self.update_hover || self.settings_hover.is_some() || (self.lib_open && self.lib_hover.is_some());
+            return Cur::Sys(if hand { IDC_HAND } else { IDC_ARROW });
         }
         if self.space {
             return Cur::Sys(IDC_SIZEALL);
@@ -1089,6 +1183,20 @@ impl App {
                     self.settings_action(a);
                 } else if !self.settings_layout().panel.contains(x, y) {
                     self.settings_open = false;
+                }
+            }
+            return;
+        }
+        if self.lib_open {
+            self.drag = Drag::Swallow;
+            if self.rename.is_some() {
+                // Clicking anywhere else finishes the rename (like Explorer).
+                self.commit_rename();
+                return;
+            }
+            if btn == 1 {
+                if let Some(a) = self.lib_hit(x, y) {
+                    self.lib_action(a);
                 }
             }
             return;
@@ -1252,12 +1360,13 @@ impl App {
         }
         if matches!(self.drag, Drag::None) {
             let sh = if self.settings_open { self.settings_hit(x, y) } else { None };
-            let uh = self.update_pill().is_some_and(|(r, _)| r.contains(x, y));
+            let uh = !self.lib_open && self.update_pill().is_some_and(|(r, _)| r.contains(x, y));
             if sh != self.settings_hover || uh != self.update_hover {
                 self.settings_hover = sh;
                 self.update_hover = uh;
             }
-            let h = if self.settings_open { None } else { self.hit_ui(x, y) };
+            self.lib_hover = if self.lib_open && !self.settings_open { self.lib_hit(x, y) } else { None };
+            let h = if self.settings_open || self.lib_open { None } else { self.hit_ui(x, y) };
             if h != self.hover {
                 self.hover = h;
                 self.tooltip = None;
@@ -1383,6 +1492,15 @@ impl App {
     }
 
     fn on_wheel(&mut self, delta: i32, horizontal: bool, sx: i32, sy: i32) {
+        if self.lib_open {
+            if !horizontal && !self.settings_open {
+                let l = self.lib_layout();
+                self.lib_scroll = (self.lib_scroll.min(l.max_scroll) - delta as f32 / 120.0 * 90.0 * l.us).clamp(0.0, l.max_scroll);
+                self.lib_hover = self.lib_hit(sx, sy);
+                self.invalidate();
+            }
+            return;
+        }
         if !horizontal && self.scroll_card(delta, sx, sy) {
             return;
         }
@@ -1498,6 +1616,7 @@ impl App {
             }
             UiItem::Help => self.help = !self.help,
             UiItem::Settings => self.open_settings(),
+            UiItem::Library => self.toggle_library(),
         }
         self.invalidate();
     }
@@ -1534,6 +1653,10 @@ impl App {
             return Out::Def; // Alt+F4 etc.
         }
         let ch = vk as u8 as char;
+        // The Library screen only takes board shortcuts.
+        if self.lib_open && !(ctrl && (matches!(ch, 'O' | 'N' | 'L') || vk == VK_OEM_COMMA)) && vk != VK_ESCAPE && vk != VK_F1 {
+            return Out::Ret(0);
+        }
         if ctrl {
             match ch {
                 'Z' if shift => self.redo(),
@@ -1544,8 +1667,10 @@ impl App {
                 'V' => return self.paste(),
                 'A' => self.select_all(),
                 'S' => return Out::Defer(Deferred::Save(shift), 0),
+                'E' => return Out::Defer(Deferred::Export, 0),
                 'O' => return Out::Defer(Deferred::Open, 0),
                 'N' => return Out::Defer(Deferred::New, 0),
+                'L' => self.toggle_library(),
                 '0' => self.set_zoom_center(1.0),
                 _ if vk == VK_OEM_COMMA => self.open_settings(),
                 _ => match vk {
@@ -1570,6 +1695,8 @@ impl App {
                 self.toast = None;
                 if self.settings_open {
                     self.settings_open = false;
+                } else if self.lib_open {
+                    self.close_library();
                 } else if self.card.is_some() {
                     self.card = None;
                 } else if self.help {
@@ -1811,18 +1938,29 @@ impl App {
         Some(r)
     }
 
-    /// Which account answers, or None after pointing the user to Settings.
+    /// Which account answers (for the AI chosen in Settings), or None after pointing the user to Settings.
     fn ai_backend(&mut self) -> Option<crate::ai::Backend> {
+        use crate::ai::Backend;
+        use crate::settings::Provider;
         self.load_key_once();
-        if let Some(k) = &self.api_key {
-            Some(crate::ai::Backend::ApiKey(k.clone()))
-        } else if self.use_claude_code && crate::ai::find_claude().is_some() {
-            Some(crate::ai::Backend::ClaudeCode)
-        } else {
-            self.show_toast("Sign in to use AI: sign in with Claude or paste an API key in Settings.".into(), false);
+        let b = match self.provider {
+            Provider::Claude => match &self.api_key {
+                Some(k) => Some(Backend::AnthropicKey(k.clone())),
+                None if self.use_claude_code && crate::ai::find_claude().is_some() => Some(Backend::ClaudeCode),
+                None => None,
+            },
+            Provider::OpenAI => match &self.openai_key {
+                Some(k) => Some(Backend::OpenAIKey(k.clone())),
+                None if self.use_codex && crate::ai::find_codex().is_some() => Some(Backend::Codex),
+                None => None,
+            },
+        };
+        if b.is_none() {
+            let who = self.ai_label();
+            self.show_toast(format!("Sign in to use AI: sign in with {who} or paste an API key in Settings."), false);
             self.open_settings();
-            None
         }
+        b
     }
 
     /// Send the area `r` to Claude for `question` (None = "=" evaluate).
@@ -1950,8 +2088,9 @@ impl App {
             crate::ai::Answer::Ask(o) => {
                 let drawn = self.draw_items(&pe, &o.drawing);
                 if o.reply.is_empty() {
-                    let msg = if drawn > 0 { "Claude drew on the canvas. Ctrl+Z removes it." } else { "Claude had nothing to add." };
-                    self.show_toast(msg.into(), false);
+                    let who = self.ai_label();
+                    let msg = if drawn > 0 { format!("{who} drew on the canvas. Ctrl+Z removes it.") } else { format!("{who} had nothing to add.") };
+                    self.show_toast(msg, false);
                     return;
                 }
                 self.card = Some(AnswerCard {
@@ -2073,32 +2212,36 @@ impl App {
                         Err(_) => UpdateState::Idle,
                     };
                 }
-                Event::UpdateReady(Ok(())) => match self.stash_session() {
-                    Ok(()) => match crate::update::restart() {
-                        Ok(()) => out = Out::Defer(Deferred::Exit, 0),
-                        Err(e) => {
-                            self.update = UpdateState::Failed(e.clone());
-                            self.show_toast(format!("Update installed; restart BetterPaint to use it. ({e})"), true);
-                        }
-                    },
-                    Err(e) => {
-                        self.update = UpdateState::Failed(e.clone());
-                        self.show_toast(format!("Update installed; restart BetterPaint to use it. ({e})"), true);
-                    }
-                },
+                // Saving the board (or asking) happens outside this handler, then we restart into it.
+                Event::UpdateReady(Ok(())) => out = Out::Defer(Deferred::RestartForUpdate, 0),
                 Event::UpdateReady(Err(e)) => {
                     self.update = UpdateState::Failed(e.clone());
                     self.show_toast(e, true);
                 }
-                Event::KeyChecked(res) => {
+                Event::KeyChecked(provider, res) => {
                     self.key_busy = false;
-                    match res.and_then(|k| crate::ai::save_api_key(&k).map(|_| k)) {
+                    match res.and_then(|k| crate::ai::save_api_key(provider, &k).map(|_| k)) {
                         Ok(k) => {
-                            self.api_key = Some(k);
-                            self.api_key_loaded = true;
+                            match provider {
+                                crate::settings::Provider::Claude => self.api_key = Some(k),
+                                crate::settings::Provider::OpenAI => self.openai_key = Some(k),
+                            }
                             self.show_toast("API key saved. Select handwriting and press = to try it.".into(), false);
                         }
                         Err(e) => self.show_toast(e, true),
+                    }
+                }
+                Event::Codex(st) => {
+                    self.codex = Some(st);
+                    self.codex_checking = false;
+                }
+                Event::Thumbs(list) => {
+                    for (path, exists, img) in list {
+                        if let Some(it) = self.lib_items.iter_mut().find(|i| i.path == path) {
+                            it.exists = exists;
+                            it.thumb = img;
+                            it.loaded = true;
+                        }
                     }
                 }
             }
@@ -2117,44 +2260,91 @@ impl App {
         self.help = false;
         self.popup = false;
         self.load_key_once();
-        if !self.claude_checking {
-            self.claude_checking = true;
-            crate::bg::spawn(self.win(), || crate::bg::Event::Claude(crate::ai::claude_status()));
-        }
+        self.refresh_cli_status();
         self.apply_cursor();
         self.invalidate();
     }
 
+    /// Re-check the sign-in state of the CLI for the chosen AI (in the background).
+    fn refresh_cli_status(&mut self) {
+        match self.provider {
+            crate::settings::Provider::Claude if !self.claude_checking => {
+                self.claude_checking = true;
+                crate::bg::spawn(self.win(), || crate::bg::Event::Claude(crate::ai::claude_status()));
+            }
+            crate::settings::Provider::OpenAI if !self.codex_checking => {
+                self.codex_checking = true;
+                crate::bg::spawn(self.win(), || crate::bg::Event::Codex(crate::ai::codex_status()));
+            }
+            _ => {}
+        }
+    }
+
     fn load_key_once(&mut self) {
-        if !self.api_key_loaded {
-            self.api_key = crate::ai::load_api_key();
-            self.api_key_loaded = true;
+        if !self.keys_loaded {
+            self.api_key = crate::ai::load_api_key(crate::settings::Provider::Claude);
+            self.openai_key = crate::ai::load_api_key(crate::settings::Provider::OpenAI);
+            self.keys_loaded = true;
         }
     }
 
     fn settings_action(&mut self, a: SAction) {
+        use crate::settings::Provider;
+        let claude = self.provider == Provider::Claude;
         match a {
             SAction::Close => self.settings_open = false,
-            SAction::ClaudeGet => platform::open_url("https://code.claude.com/docs/en/setup"),
-            SAction::ClaudeSignIn => {
-                self.claude_checking = true;
-                crate::ai::claude_login(self.win());
+            SAction::SetProvider(p) => {
+                self.provider = p;
+                self.refresh_cli_status();
             }
-            SAction::ClaudeToggle => self.use_claude_code = !self.use_claude_code,
+            SAction::CliGet => platform::open_url(if claude {
+                "https://code.claude.com/docs/en/setup"
+            } else {
+                "https://github.com/openai/codex#quickstart"
+            }),
+            SAction::CliSignIn => {
+                if claude {
+                    self.claude_checking = true;
+                    crate::ai::claude_login(self.win());
+                } else {
+                    self.codex_checking = true;
+                    crate::ai::codex_login(self.win());
+                }
+            }
+            SAction::CliToggle => {
+                if claude {
+                    self.use_claude_code = !self.use_claude_code;
+                } else {
+                    self.use_codex = !self.use_codex;
+                }
+            }
             SAction::PasteKey => match platform::clipboard_get_text(self.hwnd) {
                 Some(t) if !t.trim().is_empty() => {
                     let k = t.trim().to_string();
+                    let p = self.provider;
                     self.key_busy = true;
-                    crate::bg::spawn(self.win(), move || crate::bg::Event::KeyChecked(crate::ai::validate_api_key(&k).map(|_| k)));
+                    crate::bg::spawn(self.win(), move || crate::bg::Event::KeyChecked(p, crate::ai::validate_api_key(p, &k).map(|_| k)));
                 }
-                _ => self.show_toast("Copy your API key first (console.anthropic.com > API keys), then click Paste.".into(), false),
+                _ => {
+                    let site = if claude { "console.anthropic.com" } else { "platform.openai.com" };
+                    self.show_toast(format!("Copy your API key first ({site} > API keys), then click Paste."), false)
+                }
             },
             SAction::RemoveKey => {
-                crate::ai::delete_api_key();
-                self.api_key = None;
+                crate::ai::delete_api_key(self.provider);
+                if claude {
+                    self.api_key = None;
+                } else {
+                    self.openai_key = None;
+                }
                 self.show_toast("API key removed from this computer.".into(), false);
             }
-            SAction::ToggleKeep => self.keep_canvas = !self.keep_canvas,
+            SAction::ToggleAutosave => self.autosave = !self.autosave,
+            SAction::OpenBoardsFolder => {
+                let d = platform::boards_dir();
+                let _ = std::fs::create_dir_all(&d);
+                platform::open_url(&d.to_string_lossy());
+            }
             SAction::ToggleGrid => self.grid = !self.grid,
             SAction::ToggleAutoUpdate => self.auto_update = !self.auto_update,
             SAction::CheckUpdate => self.check_updates(true),
@@ -2196,36 +2386,347 @@ impl App {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(1500));
             crate::update::cleanup_old_versions();
+            crate::install::sync_registration();
             if check {
                 crate::bg::post(win, crate::bg::Event::Release(crate::update::check(), false));
             }
         });
     }
 
-    /// Save the canvas so the next start can restore it.
-    pub fn stash_session(&mut self) -> Result<(), String> {
-        self.commit_floating();
-        crate::session::save(&self.canvas, self.ox, self.oy, self.zoom, self.file_path.as_ref())
+    // -------------------------------------------------------------- library screen
+
+    pub fn toggle_library(&mut self) {
+        if self.lib_open {
+            self.close_library();
+        } else {
+            self.open_library();
+        }
     }
 
-    fn restore_session(&mut self) {
-        let Some(s) = crate::session::load() else { return };
-        if self.has_content() {
+    pub fn open_library(&mut self) {
+        if self.is_drawing() {
             return;
         }
-        self.canvas = s.canvas;
-        self.ox = s.ox.round();
-        self.oy = s.oy.round();
-        self.zoom = s.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        self.file_path = s.file_path;
+        self.close_ask();
+        self.popup = false;
+        self.help = false;
+        self.settings_open = false;
+        self.tooltip = None;
+        self.hover = None;
+        self.pressed = None;
+        // Save first, so the current board is listed with an up-to-date preview.
+        if self.autosave {
+            if let Err(e) = self.autosave_now() {
+                self.show_toast(format!("Autosave failed: {e}"), true);
+            }
+        }
+        self.lib_open = true;
+        self.lib_scroll = 0.0;
+        self.refresh_lib_items();
+        self.lib_hover = self.lib_hit(self.mouse.0, self.mouse.1);
+        self.apply_cursor();
+        self.invalidate();
+    }
+
+    pub fn close_library(&mut self) {
+        if !self.lib_open {
+            return;
+        }
+        self.cancel_rename();
+        self.lib_open = false;
+        self.lib_hover = None;
+        self.apply_cursor();
+        self.invalidate();
+    }
+
+    /// Rebuild the Library's list from its index; previews load in the background.
+    fn refresh_lib_items(&mut self) {
+        let mut old: std::collections::HashMap<PathBuf, crate::ui::LibItem> =
+            std::mem::take(&mut self.lib_items).into_iter().map(|i| (i.path.clone(), i)).collect();
+        let items: Vec<crate::ui::LibItem> = self
+            .library
+            .sorted()
+            .into_iter()
+            .map(|e| {
+                let prev = old.remove(&e.path);
+                crate::ui::LibItem {
+                    path: e.path.clone(),
+                    name: crate::board::name_of(&e.path),
+                    opened: e.opened,
+                    exists: prev.as_ref().map_or(true, |p| p.exists),
+                    loaded: false,
+                    // Keep the old preview until the new one arrives (no flicker).
+                    thumb: prev.and_then(|p| p.thumb),
+                }
+            })
+            .collect();
+        let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+        self.lib_items = items;
+        if paths.is_empty() {
+            return;
+        }
+        crate::bg::spawn(self.win(), move || {
+            let list = paths
+                .into_iter()
+                .map(|p| {
+                    let exists = p.is_file();
+                    let img = if exists { crate::board::read_thumb(&p).and_then(|b| platform::decode_bytes(&b).ok()) } else { None };
+                    (p, exists, img)
+                })
+                .collect();
+            crate::bg::Event::Thumbs(list)
+        });
+    }
+
+    fn lib_action(&mut self, a: crate::ui::LibAct) {
+        use crate::ui::LibAct;
+        match a {
+            LibAct::Close => self.close_library(),
+            LibAct::NewBoard => self.defer = Some(Deferred::New),
+            LibAct::OpenFile => self.defer = Some(Deferred::Open),
+            LibAct::Open(i) => {
+                let Some(it) = self.lib_items.get(i) else { return };
+                if self.is_current_board(&it.path) {
+                    self.close_library();
+                } else if !it.exists {
+                    self.show_toast("This board was moved or deleted. Open it from its new place with Open file.".into(), true);
+                } else {
+                    self.defer = Some(Deferred::OpenBoard(it.path.clone()));
+                }
+            }
+            LibAct::Rename(i) => self.start_rename(i),
+            LibAct::Folder(i) => {
+                if let Some(it) = self.lib_items.get(i) {
+                    platform::show_in_folder(&it.path);
+                }
+            }
+            LibAct::Remove(i) => {
+                let Some(it) = self.lib_items.get(i) else { return };
+                let (path, name, exists) = (it.path.clone(), it.name.clone(), it.exists);
+                if exists {
+                    if !platform::confirm(self.hwnd, &format!("Move \"{name}\" to the Recycle Bin?\n\nYou can restore it from there.")) {
+                        return;
+                    }
+                    if let Err(e) = platform::recycle(&path) {
+                        self.show_toast(e, true);
+                        return;
+                    }
+                    if self.is_current_board(&path) {
+                        // Its file is gone; start fresh rather than silently saving it again.
+                        self.saved_id = self.top_id();
+                        self.file_path = None;
+                        self.new_doc();
+                        self.open_library();
+                    }
+                }
+                self.library.remove(&path);
+                self.library.save();
+                self.lib_items.retain(|it| it.path != path);
+                let msg = if exists { format!("\"{name}\" moved to the Recycle Bin.") } else { format!("Removed \"{name}\" from the Library.") };
+                self.show_toast(msg, false);
+            }
+        }
+        self.lib_hover = None;
+        self.invalidate();
+    }
+
+    fn start_rename(&mut self, i: usize) {
+        self.cancel_rename();
+        let Some(it) = self.lib_items.get(i) else { return };
+        let path = it.path.clone();
+        let text = wide(&it.name);
+        let edit = unsafe {
+            let class = wide("EDIT");
+            let style = WS_CHILD | WS_VISIBLE | 0x0080 /* ES_AUTOHSCROLL */;
+            let h = CreateWindowExW(0, class.as_ptr(), text.as_ptr(), style, -1000, -1000, 10, 10, self.hwnd, null_mut(), null_mut(), std::ptr::null());
+            if h.is_null() {
+                return;
+            }
+            let old = SetWindowLongPtrW(h, GWLP_WNDPROC, edit_proc as *const () as isize);
+            EDIT_PROC.store(old, std::sync::atomic::Ordering::Relaxed);
+            SendMessageW(h, WM_SETFONT, self.fonts.bold as usize, 0);
+            SendMessageW(h, 0x00D3 /* EM_SETMARGINS */, 3, (5 << 16) | 5);
+            SendMessageW(h, 0x00B1 /* EM_SETSEL */, 0, -1);
+            h
+        };
+        self.rename = Some(Rename { path, edit, placed: None });
+        self.place_rename();
+        unsafe { SetFocus(edit) };
+        self.invalidate();
+    }
+
+    /// Keep the rename box over the board's name (the list can scroll).
+    pub fn place_rename(&mut self) {
+        let Some(r) = self.rename_rect() else { return };
+        let Some(rn) = &mut self.rename else { return };
+        if rn.placed != Some(r) {
+            rn.placed = Some(r);
+            unsafe { SetWindowPos(rn.edit, null_mut(), r.x0, r.y0, r.w(), r.h(), SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
+    }
+
+    pub fn cancel_rename(&mut self) {
+        if let Some(r) = self.rename.take() {
+            unsafe {
+                DestroyWindow(r.edit);
+                SetFocus(self.hwnd);
+            }
+            self.invalidate();
+        }
+    }
+
+    /// Enter in the rename box: rename the board's file.
+    fn commit_rename(&mut self) {
+        let Some(r) = self.rename.as_ref() else { return };
+        let (old, edit) = (r.path.clone(), r.edit);
+        let text = unsafe {
+            let n = GetWindowTextLengthW(edit);
+            let mut buf = vec![0u16; n as usize + 1];
+            let got = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
+            String::from_utf16_lossy(&buf[..got.max(0) as usize])
+        };
+        self.cancel_rename();
+        let name = crate::board::clean_name(&text);
+        if name.is_empty() || name == crate::board::name_of(&old) {
+            return;
+        }
+        let new = old.with_file_name(format!("{name}.{}", crate::board::EXT));
+        let case_only = new.to_string_lossy().eq_ignore_ascii_case(&old.to_string_lossy());
+        if new.exists() && !case_only {
+            self.show_toast(format!("There is already a board called \"{name}\" in that folder."), true);
+            return;
+        }
+        if let Err(e) = std::fs::rename(&old, &new) {
+            self.show_toast(format!("Couldn't rename the board: {e}"), true);
+            return;
+        }
+        self.library.rename(&old, &new);
+        self.library.save();
+        if self.is_current_board(&old) {
+            self.file_path = Some(new.clone());
+        }
+        if let Some(it) = self.lib_items.iter_mut().find(|i| i.path == old) {
+            it.path = new;
+            it.name = name;
+        }
+        self.invalidate();
+    }
+
+    // -------------------------------------------------------------- boards
+
+    pub fn is_current_board(&self, p: &Path) -> bool {
+        self.file_path.as_deref().is_some_and(|c| c.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))
+    }
+
+    /// Small preview of the board (for the Library), as PNG. Empty boards have none.
+    fn thumbnail_png(&mut self) -> Vec<u8> {
+        let Some(b) = self.canvas.bounds() else { return Vec::new() };
+        let (tw, th) = (480i32, 300i32);
+        let pad = 18.0;
+        let z = ((tw as f64 - 2.0 * pad) / b.w() as f64).min((th as f64 - 2.0 * pad) / b.h() as f64).min(2.0);
+        let ox = (tw as f64 / 2.0 - (b.x0 as f64 + b.w() as f64 / 2.0) * z).round();
+        let oy = (th as f64 / 2.0 - (b.y0 as f64 + b.h() as f64 / 2.0) * z).round();
+        let level = render::mip_level(z);
+        if level > 0 {
+            let (a, c, d, e) = b.tiles();
+            self.canvas.ensure_mips(a, c, d, e);
+        }
+        let params = render::Params { canvas: &self.canvas, ox, oy, zoom: z, level, bg: BG, grid: None, floating: None };
+        let mut buf = vec![0u32; (tw * th) as usize];
+        render::compose(&mut buf, tw as usize, IRect::new(0, 0, tw, th), &params, self.threads);
+        for p in buf.iter_mut() {
+            *p |= 0xFF00_0000;
+        }
+        platform::encode_png(tw, th, &buf, true).unwrap_or_default()
+    }
+
+    /// Save the board as a .bpaint file at `path` (it becomes the board's file).
+    pub fn save_board_to(&mut self, path: &Path) -> Result<(), String> {
+        self.commit_floating();
+        let thumb = self.thumbnail_png();
+        crate::board::save(path, &self.canvas, self.ox, self.oy, self.zoom, &thumb)?;
+        self.file_path = Some(path.to_path_buf());
+        self.saved_id = self.top_id();
+        self.library.touch(path);
+        self.library.save();
+        self.invalidate();
+        Ok(())
+    }
+
+    /// Save unsaved changes: to the board's file, or (for a new board with drawings) to a new
+    /// file in Documents\BetterPaint. Nothing happens if there is nothing new to save.
+    pub fn autosave_now(&mut self) -> Result<(), String> {
+        if self.is_drawing() || !self.is_dirty() {
+            return Ok(());
+        }
+        let path = match &self.file_path {
+            Some(p) => p.clone(),
+            None if self.has_content() => crate::board::unused_path(&platform::boards_dir(), "Board"),
+            None => return Ok(()),
+        };
+        self.save_board_to(&path)
+    }
+
+    /// Replace the current board with the one in `path` (the caller saves the current one first).
+    pub fn open_board(&mut self, path: &Path) -> Result<(), String> {
+        let b = crate::board::load(path)?;
+        self.new_doc();
+        self.canvas = b.canvas;
+        self.ox = b.ox.round();
+        self.oy = b.oy.round();
+        self.zoom = b.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.file_path = Some(path.to_path_buf());
+        self.library.touch(path);
+        self.library.save();
+        self.close_library();
         self.full_dirty = true;
         self.invalidate();
+        Ok(())
+    }
+
+    /// Canvases kept by older versions ("keep my canvas") become boards in the Library.
+    /// With `open`, the recovered board is opened (used after updating from such a version).
+    pub fn migrate_kept_canvas(&mut self, open: bool) {
+        let Some(s) = crate::session::load() else { return };
+        if s.canvas.tiles.is_empty() {
+            crate::session::clear();
+            return;
+        }
+        let path = crate::board::unused_path(&platform::boards_dir(), "Recovered board");
+        let prev = std::mem::replace(&mut self.canvas, s.canvas);
+        let view = (self.ox, self.oy, self.zoom);
+        (self.ox, self.oy, self.zoom) = (s.ox, s.oy, s.zoom);
+        let thumb = self.thumbnail_png();
+        let saved = crate::board::save(&path, &self.canvas, self.ox, self.oy, self.zoom, &thumb);
+        if saved.is_ok() {
+            crate::session::clear();
+            self.library.touch(&path);
+            self.library.save();
+        }
+        if open && saved.is_ok() {
+            self.file_path = Some(path);
+            self.full_dirty = true;
+            self.invalidate();
+        } else {
+            self.canvas = prev;
+            (self.ox, self.oy, self.zoom) = view;
+        }
+    }
+
+    /// Export what's on the board as a PNG (transparent background); the board itself is unchanged.
+    pub fn export_png(&mut self, path: &Path) -> Result<(), String> {
+        self.commit_floating();
+        let b = self.canvas.bounds().ok_or_else(|| "The board is empty - nothing to export.".to_string())?;
+        let px = self.canvas.read_rect(b);
+        platform::save_png(path, b.w(), b.h(), &px)?;
+        self.show_toast(format!("Exported {}", path.display()), false);
+        Ok(())
     }
 
     /// Write Claude's answer on the canvas just after the evaluated area (one undoable step).
     fn write_answer(&mut self, rect: WRect, o: crate::ai::EvalOut) {
         if o.result.is_empty() {
-            let msg = if o.note.is_empty() { "Claude didn't find anything to evaluate there.".to_string() } else { o.note };
+            let msg = if o.note.is_empty() { format!("{} didn't find anything to evaluate there.", self.ai_label()) } else { o.note };
             self.show_toast(msg, false);
             return;
         }
@@ -2241,7 +2742,7 @@ impl App {
         self.canvas.stamp(&mut txn, &img.px, dest);
         self.mark_world(dest);
         self.commit(txn);
-        let mut msg = format!("Claude read:  {}", o.expression);
+        let mut msg = format!("{} read:  {}", self.ai_label(), o.expression);
         if !o.note.is_empty() {
             msg.push_str("   \u{b7}   ");
             msg.push_str(&o.note);
@@ -2287,6 +2788,9 @@ impl App {
         self.zoom = 1.0;
         self.ox = 0.0;
         self.oy = 0.0;
+        self.card = None;
+        self.close_ask();
+        self.close_library();
         self.full_dirty = true;
         self.invalidate();
     }
@@ -2294,13 +2798,16 @@ impl App {
     pub fn open_path(&mut self, path: PathBuf, as_document: bool) -> Result<(), String> {
         let img = platform::load_image_file(&path)?;
         if as_document || !self.has_content() {
+            // The image starts a new (unsaved) board; boards are saved as .bpaint, never over the image.
             self.new_doc();
             let r = WRect::new(0, 0, img.w, img.h);
             let mut txn = Txn::default();
             self.canvas.stamp(&mut txn, &img.px, r);
-            self.file_path = Some(path);
+            self.commit(txn);
             self.fit_rect(r, 1.0);
+            let _ = path;
         } else {
+            self.close_library();
             self.place_image(img, None);
         }
         self.invalidate();
@@ -2338,17 +2845,6 @@ impl App {
         }
     }
 
-    pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
-        self.commit_floating();
-        let b = self.canvas.bounds().ok_or_else(|| "The canvas is empty - nothing to save.".to_string())?;
-        let px = self.canvas.read_rect(b);
-        platform::save_png(path, b.w(), b.h(), &px)?;
-        self.file_path = Some(path.to_path_buf());
-        self.saved_id = self.top_id();
-        self.invalidate();
-        Ok(())
-    }
-
     pub fn save_settings(&self) {
         let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
         wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -2362,9 +2858,11 @@ impl App {
             brush: self.brush,
             eraser: self.eraser,
             grid: self.grid,
-            keep_canvas: self.keep_canvas,
+            autosave: self.autosave,
             auto_update: self.auto_update,
+            provider: self.provider,
             use_claude_code: self.use_claude_code,
+            use_codex: self.use_codex,
             install_prompt: self.install_prompt,
         }
         .save();

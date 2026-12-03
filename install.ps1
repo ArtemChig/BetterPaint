@@ -1,6 +1,5 @@
 # Installs your local build of BetterPaint for the current user (no admin rights needed).
-# Regular users don't need this: download BetterPaint.exe from the Releases page, run it,
-# and choose "Yes" to install.
+# Regular users don't need this: they download BetterPaint-Setup.exe from the Releases page.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 

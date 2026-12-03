@@ -1,52 +1,84 @@
-﻿#![windows_subsystem = "windows"]
-//! BetterPaint — a fast, infinite, dark-themed paint app for Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+//! BetterPaint — a fast, infinite, dark-themed paint app for Windows and macOS.
 
 mod ai;
 mod app;
 mod bg;
+mod board;
 mod canvas;
 mod gfx;
+#[cfg_attr(target_os = "macos", path = "mac/install.rs")]
 mod install;
+mod library;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg_attr(target_os = "macos", path = "mac/net.rs")]
 mod net;
 mod platform;
 mod render;
 mod session;
+mod settings;
 mod ui;
 mod update;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
+#[cfg(windows)]
+use std::ptr::null;
+use std::ptr::null_mut;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+#[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::DragAcceptFiles;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+#[cfg(target_os = "macos")]
+use crate::mac::w32::*;
 
-use app::{App, Deferred, Out, BG, WM_APP_OPEN};
-use platform::{wide, Answer, Settings};
+use app::{App, Deferred};
+#[cfg(windows)]
+use app::{Out, BG, WM_APP_OPEN};
+use platform::Answer;
+#[cfg(windows)]
+use platform::{wide, Settings};
 
 thread_local! {
     static APP: RefCell<Option<Box<App>>> = const { RefCell::new(None) };
 }
 
 /// Run `f` with the app, unless it is already borrowed (re-entrant message) or not created yet.
-fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+pub(crate) fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|c| match c.try_borrow_mut() {
         Ok(mut g) => g.as_mut().map(|a| f(a)),
         Err(_) => None,
     })
 }
 
+/// Install the app object (the macOS shell does this once its window exists).
+#[cfg(target_os = "macos")]
+pub(crate) fn set_app(app: Box<App>) {
+    APP.with(|c| *c.borrow_mut() = Some(app));
+}
+
+#[cfg(windows)]
 fn ft(f: FILETIME) -> u64 {
     ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
 }
 
+#[cfg(windows)]
 pub fn ms_since_process_start() -> f64 {
     unsafe {
         let z = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
@@ -57,8 +89,15 @@ pub fn ms_since_process_start() -> f64 {
     }
 }
 
+/// Milliseconds since the process started (startup-time tests).
+#[cfg(target_os = "macos")]
+pub fn ms_since_process_start() -> f64 {
+    mac::shell::started().elapsed().as_secs_f64() * 1000.0
+}
+
 /// Dark colors for the "/" question box (a native edit control). Handled outside the app
 /// borrow because the edit control asks for them while it paints, at any time.
+#[cfg(windows)]
 fn edit_colors(hdc: windows_sys::Win32::Graphics::Gdi::HDC) -> LRESULT {
     use std::sync::OnceLock;
     use windows_sys::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
@@ -72,6 +111,7 @@ fn edit_colors(hdc: windows_sys::Win32::Graphics::Gdi::HDC) -> LRESULT {
     brush as LRESULT
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CTLCOLOREDIT {
         return edit_colors(wp as _);
@@ -87,7 +127,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Actions that show modal UI or resize the window run outside the app borrow.
-fn run_deferred(hwnd: HWND, d: Deferred) {
+pub(crate) fn run_deferred(hwnd: HWND, d: Deferred) {
     match d {
         Deferred::SetPos(r) => unsafe {
             SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -95,80 +135,107 @@ fn run_deferred(hwnd: HWND, d: Deferred) {
         Deferred::Save(as_) => {
             save_flow(hwnd, as_);
         }
+        Deferred::Export => export_flow(hwnd),
         Deferred::Open => {
+            // From the Library an image starts a new board; on a board it is pasted in.
+            let from_library = with_app(|a| a.lib_open).unwrap_or(false);
             if let Some(p) = platform::open_dialog(hwnd) {
-                if let Some(Err(e)) = with_app(|a| a.open_path(p, false)) {
-                    platform::error_box(hwnd, &e);
+                if board::is_board_path(&p) {
+                    open_board_flow(hwnd, p);
+                } else if !from_library || confirm_leave(hwnd) {
+                    if let Some(Err(e)) = with_app(|a| a.open_path(p, from_library)) {
+                        platform::error_box(hwnd, &e);
+                    }
                 }
             }
         }
+        Deferred::OpenBoard(p) => open_board_flow(hwnd, p),
         Deferred::New => {
-            if confirm_discard(hwnd) {
+            if confirm_leave(hwnd) {
                 with_app(|a| a.new_doc());
             }
         }
         Deferred::Close => {
-            if with_app(|a| a.keep_canvas).unwrap_or(false) {
-                // Keep the canvas for next time instead of asking to save.
-                match with_app(|a| a.stash_session()) {
-                    Some(Err(e)) => {
-                        let msg = format!("Couldn't keep the canvas for next time ({e}).\n\nClose anyway? Unsaved drawings will be lost.");
-                        if platform::confirm(hwnd, &msg) {
-                            unsafe { DestroyWindow(hwnd) };
-                        }
-                    }
-                    _ => unsafe {
-                        DestroyWindow(hwnd);
-                    },
-                }
-            } else if confirm_discard(hwnd) {
-                session::clear();
+            if confirm_leave(hwnd) {
                 unsafe { DestroyWindow(hwnd) };
             }
         }
-        Deferred::Exit => unsafe {
-            DestroyWindow(hwnd);
-        },
+        Deferred::RestartForUpdate => {
+            if confirm_leave(hwnd) {
+                let board = with_app(|a| a.file_path.clone()).flatten();
+                match update::restart(board.as_deref()) {
+                    Ok(()) => unsafe {
+                        DestroyWindow(hwnd);
+                    },
+                    Err(e) => platform::error_box(hwnd, &format!("The update is installed. Restart BetterPaint to use it.\n\n{e}")),
+                }
+            } else {
+                platform::info_box(hwnd, "The update is installed and will be used the next time you open BetterPaint.");
+            }
+        }
         Deferred::Message(s) => platform::error_box(hwnd, &s),
     }
     with_app(|a| a.invalidate());
 }
 
-fn confirm_discard(hwnd: HWND) -> bool {
-    let (need, name) = with_app(|a| (a.needs_save_prompt(), a.doc_name())).unwrap_or((false, String::new()));
-    if !need {
-        return true;
-    }
-    match platform::ask_save(hwnd, &name) {
-        Answer::Yes => save_flow(hwnd, false),
-        Answer::No => true,
-        Answer::Cancel => false,
+/// Before leaving the current board (new board, other board, close, update): save it
+/// automatically, or with autosave off, ask like Paint. Returns false to stay.
+fn confirm_leave(hwnd: HWND) -> bool {
+    let Some((autosave, need, name)) = with_app(|a| (a.autosave, a.needs_save_prompt(), a.doc_name())) else { return true };
+    if autosave {
+        match with_app(|a| a.autosave_now()) {
+            Some(Err(e)) => platform::confirm(hwnd, &format!("Couldn't save this board ({e}).\n\nContinue anyway? Unsaved changes will be lost.")),
+            _ => true,
+        }
+    } else if !need {
+        true
+    } else {
+        match platform::ask_save(hwnd, &name) {
+            Answer::Yes => save_flow(hwnd, false),
+            Answer::No => true,
+            Answer::Cancel => false,
+        }
     }
 }
 
-fn save_flow(hwnd: HWND, force_dialog: bool) -> bool {
-    let Some((has, path, name)) = with_app(|a| {
+fn open_board_flow(hwnd: HWND, p: PathBuf) {
+    if with_app(|a| a.is_current_board(&p)) == Some(true) {
+        with_app(|a| a.close_library());
+        return;
+    }
+    if confirm_leave(hwnd) {
+        if let Some(Err(e)) = with_app(|a| a.open_board(&p)) {
+            platform::error_box(hwnd, &e);
+        }
+    }
+}
+
+/// Ctrl+S (or Ctrl+Shift+S with `choose`): save the board as a .bpaint file.
+fn save_flow(hwnd: HWND, choose: bool) -> bool {
+    let Some((has, path, name, autosave)) = with_app(|a| {
         a.commit_floating();
-        (!a.canvas.tiles.is_empty(), a.file_path.clone(), a.doc_name())
+        (a.has_content(), a.file_path.clone(), a.doc_name(), a.autosave)
     }) else {
         return false;
     };
-    if !has {
-        platform::info_box(hwnd, "The canvas is empty \u{2014} nothing to save.");
+    if !has && path.is_none() {
+        platform::info_box(hwnd, "The board is empty \u{2014} nothing to save yet.");
         return false;
     }
-    let path = match (force_dialog, path) {
+    let target = match (choose, path) {
         (false, Some(p)) => p,
-        _ => {
-            let suggested = if name == "Untitled" { "Untitled.png".to_string() } else { name };
-            match platform::save_dialog(hwnd, &suggested) {
-                Some(p) => p,
-                None => return false,
-            }
-        }
+        // New board with autosave on: it gets a file in Documents\BetterPaint (rename it in the Library).
+        (false, None) if autosave => board::unused_path(&platform::boards_dir(), "Board"),
+        _ => match platform::save_board_dialog(hwnd, &name, &platform::boards_dir()) {
+            Some(p) => p,
+            None => return false,
+        },
     };
-    match with_app(|a| a.save_to(&path)) {
-        Some(Ok(())) => true,
+    match with_app(|a| a.save_board_to(&target)) {
+        Some(Ok(())) => {
+            with_app(|a| a.show_toast(format!("Saved {}", target.display()), false));
+            true
+        }
         Some(Err(e)) => {
             platform::error_box(hwnd, &e);
             false
@@ -177,6 +244,26 @@ fn save_flow(hwnd: HWND, force_dialog: bool) -> bool {
     }
 }
 
+/// Ctrl+E: export the board as a PNG.
+fn export_flow(hwnd: HWND) {
+    let Some((has, name)) = with_app(|a| {
+        a.commit_floating();
+        (a.has_content(), a.doc_name())
+    }) else {
+        return;
+    };
+    if !has {
+        platform::info_box(hwnd, "The board is empty \u{2014} nothing to export.");
+        return;
+    }
+    if let Some(p) = platform::save_dialog(hwnd, &format!("{name}.png")) {
+        if let Some(Err(e)) = with_app(|a| a.export_png(&p)) {
+            platform::error_box(hwnd, &e);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn default_rect() -> RECT {
     let mut wa = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
     unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut _, 0) };
@@ -188,6 +275,7 @@ fn default_rect() -> RECT {
 }
 
 /// First run of a downloaded copy: offer to install. Returns true if the installed copy took over.
+#[cfg(windows)]
 fn offer_install(settings: &mut Settings) -> bool {
     if install::is_installed_copy()
         || install::is_dev_build()
@@ -200,7 +288,7 @@ fn offer_install(settings: &mut Settings) -> bool {
 Yes: add it to the Start menu (press Win, type \u{201c}bett\u{201d}, Enter) and keep it up to date.\n\
 No: just run it from here this time.";
     match platform::ask_yes_no_cancel(null_mut(), msg) {
-        Answer::Yes => match install::install() {
+        Answer::Yes => match install::install(false) {
             Ok(exe) => std::process::Command::new(exe).spawn().is_ok(),
             Err(e) => {
                 platform::error_box(null_mut(), &format!("Install failed: {e}\n\nBetterPaint will run from here instead."));
@@ -216,7 +304,18 @@ No: just run it from here this time.";
     }
 }
 
+#[cfg(target_os = "macos")]
 fn main() {
+    mac::shell::run();
+}
+
+#[cfg(windows)]
+fn main() {
+    if install::is_setup_exe() || std::env::args().any(|a| a == "--setup") {
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        install::run_setup();
+        return;
+    }
     let mut startup_test: Option<PathBuf> = None;
     let mut file_arg: Option<PathBuf> = None;
     let mut restore = false;
@@ -232,7 +331,7 @@ fn main() {
             }
             Some("--install") => {
                 // Silent install (used by install.ps1).
-                std::process::exit(match install::install() {
+                std::process::exit(match install::install(false) {
                     Ok(_) => 0,
                     Err(e) => {
                         eprintln!("{e}");
@@ -241,7 +340,10 @@ fn main() {
                 });
             }
             Some("--uninstall") => {
-                if platform::confirm(null_mut(), "Uninstall BetterPaint?\n\nThis removes the app, its Start menu entry, settings and saved AI key.") {
+                if platform::confirm(
+                    null_mut(),
+                    "Uninstall BetterPaint?\n\nThis removes the app, its Start menu entry, settings and saved AI keys.\nYour boards (.bpaint files) are kept.",
+                ) {
                     match install::uninstall() {
                         Ok(()) => platform::info_box(null_mut(), "BetterPaint has been uninstalled."),
                         Err(e) => platform::error_box(null_mut(), &e),
@@ -317,6 +419,18 @@ fn main() {
         let mut app = App::new(hwnd, &settings);
         app.startup_test = startup_test;
         APP.with(|c| *c.borrow_mut() = Some(app));
+        if testing && std::env::var_os("BP_SNAPSHOT_LIBRARY").is_some() {
+            // UI snapshot test: show the Library, optionally with the mouse over a card.
+            with_app(|a| {
+                if let Some((x, y)) = std::env::var("BP_SNAPSHOT_MOUSE").ok().and_then(|m| {
+                    let (x, y) = m.split_once(',')?;
+                    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+                }) {
+                    a.mouse = (x, y);
+                }
+                a.open_library();
+            });
+        }
 
         let mut wp: WINDOWPLACEMENT = std::mem::zeroed();
         wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -325,14 +439,14 @@ fn main() {
         SetWindowPlacement(hwnd, &wp);
 
         if !testing {
-            let want_restore = (settings.keep_canvas || restore) && session::path().is_some_and(|p| p.exists());
-            if want_restore || file_arg.is_some() {
-                with_app(|a| {
-                    a.pending_restore = want_restore;
-                    a.pending_open = file_arg;
-                });
-                PostMessageW(hwnd, WM_APP_OPEN, 0, 0);
-            }
+            // Always start on a fresh board. After the first frame: open a board/image passed on
+            // the command line, and move a canvas kept by an older version into the Library
+            // (opening it if we were just updated from that version with --restore).
+            with_app(|a| {
+                a.pending_restore = restore && file_arg.is_none();
+                a.pending_open = file_arg;
+            });
+            PostMessageW(hwnd, WM_APP_OPEN, 0, 0);
             with_app(|a| a.start_background_tasks());
         }
 

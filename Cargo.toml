@@ -1,8 +1,8 @@
-﻿[package]
+[package]
 name = "betterpaint"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-description = "BetterPaint - a fast, infinite, dark-themed paint app"
+description = "BetterPaint - a better Paint for solving math problems, for Windows and macOS"
 
 [[bin]]
 name = "BetterPaint"
@@ -15,8 +15,9 @@ path = "tools/embed.rs"
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
 serde_json = "1"
+flate2 = "1"
 
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.59"
 features = [
     "Win32_Foundation",
@@ -27,10 +28,13 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
+    "Win32_UI_Controls",
+    "Win32_System_Registry",
     "Win32_System_LibraryLoader",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Com",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_Networking_WinHttp",
@@ -49,3 +53,13 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[target.'cfg(target_os = "macos")'.dependencies]
+arboard = "3.7.0"
+core-foundation = "0.10.1"
+core-graphics = "0.25.0"
+core-text = "22.0.0"
+rfd = "0.18.0"
+security-framework = "3.7.0"
+softbuffer = "0.4"
+winit = "0.30"

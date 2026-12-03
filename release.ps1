@@ -2,6 +2,7 @@
 #   1. Bump `version` in Cargo.toml and commit.
 #   2. .\release.ps1 "What changed in this version"
 # Installed copies of BetterPaint see the new release and show an "Update" button.
+# GitHub Actions then builds the macOS app and attaches BetterPaint-macOS.dmg / .zip.
 param([string]$Notes = '')
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -20,6 +21,6 @@ git push origin $tag
 if ($LASTEXITCODE -ne 0) { throw 'git push failed' }
 
 if (-not $Notes) { $Notes = "BetterPaint $tag" }
-gh release create $tag 'dist\BetterPaint.exe' --title "BetterPaint $tag" --notes $Notes
+gh release create $tag 'dist\BetterPaint-Setup.exe' 'dist\BetterPaint.exe' --title "BetterPaint $tag" --notes $Notes
 if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
 Write-Host "Released $tag"

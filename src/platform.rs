@@ -1,27 +1,40 @@
-//! Clipboard, files, dialogs and settings (Win32).
+//! Images, clipboard, files and dialogs. The Win32 versions are here; macOS has its own
+//! versions of the platform functions in mac/platform.rs.
 
+#[cfg(windows)]
 use std::ffi::OsString;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::null_mut;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+#[cfg(windows)]
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNOCANCEL,
 };
 
+#[cfg(windows)]
 const CF_DIB: u32 = 8;
+#[cfg(windows)]
 const CF_HDROP: u32 = 15;
+#[cfg(windows)]
 const CF_DIBV5: u32 = 17;
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -29,6 +42,7 @@ pub fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Premultiplied ARGB image.
+#[derive(Clone)]
 pub struct Image {
     pub w: i32,
     pub h: i32,
@@ -36,7 +50,7 @@ pub struct Image {
 }
 
 #[inline]
-fn premul(r: u32, g: u32, b: u32, a: u32) -> u32 {
+pub(crate) fn premul(r: u32, g: u32, b: u32, a: u32) -> u32 {
     if a == 255 {
         0xFF00_0000 | (r << 16) | (g << 8) | b
     } else if a == 0 {
@@ -100,6 +114,7 @@ pub fn save_png(path: &Path, w: i32, h: i32, px: &[u32]) -> Result<(), String> {
 
 // ---------------------------------------------------------------- clipboard
 
+#[cfg(windows)]
 unsafe fn open_clipboard(hwnd: HWND) -> bool {
     for _ in 0..20 {
         if OpenClipboard(hwnd) != 0 {
@@ -110,6 +125,7 @@ unsafe fn open_clipboard(hwnd: HWND) -> bool {
     false
 }
 
+#[cfg(windows)]
 unsafe fn clip_bytes(fmt: u32) -> Option<Vec<u8>> {
     let h = GetClipboardData(fmt);
     if h.is_null() {
@@ -125,6 +141,7 @@ unsafe fn clip_bytes(fmt: u32) -> Option<Vec<u8>> {
     Some(v)
 }
 
+#[cfg(windows)]
 unsafe fn drop_files(h: HDROP) -> Vec<PathBuf> {
     let count = DragQueryFileW(h, 0xFFFF_FFFF, null_mut(), 0);
     let mut out = Vec::new();
@@ -139,6 +156,7 @@ unsafe fn drop_files(h: HDROP) -> Vec<PathBuf> {
 }
 
 /// Paths from a WM_DROPFILES handle.
+#[cfg(windows)]
 pub fn dropped_files(h: HDROP) -> Vec<PathBuf> {
     unsafe { drop_files(h) }
 }
@@ -155,6 +173,7 @@ pub fn first_image(paths: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Read an image from the clipboard. None = no image there.
+#[cfg(windows)]
 pub fn clipboard_get_image(hwnd: HWND) -> Option<Result<Image, String>> {
     unsafe {
         if !open_clipboard(hwnd) {
@@ -205,13 +224,16 @@ pub fn clipboard_get_image(hwnd: HWND) -> Option<Result<Image, String>> {
     }
 }
 
+#[cfg(windows)]
 fn rd_u16(b: &[u8], o: usize) -> u32 {
     u16::from_le_bytes([b[o], b[o + 1]]) as u32
 }
+#[cfg(windows)]
 fn rd_u32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
+#[cfg(windows)]
 fn decode_dib(b: &[u8]) -> Result<Image, String> {
     if b.len() < 40 {
         return Err("Unsupported clipboard image".into());
@@ -294,6 +316,7 @@ fn decode_dib(b: &[u8]) -> Result<Image, String> {
     Ok(im)
 }
 
+#[cfg(windows)]
 fn build_dibv5(w: i32, h: i32, rgba: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(124 + rgba.len());
     let put = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
@@ -328,6 +351,7 @@ fn build_dibv5(w: i32, h: i32, rgba: &[u8]) -> Vec<u8> {
     v
 }
 
+#[cfg(windows)]
 unsafe fn set_clip(fmt: u32, data: &[u8]) -> bool {
     let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
     if h.is_null() {
@@ -348,6 +372,7 @@ unsafe fn set_clip(fmt: u32, data: &[u8]) -> bool {
 }
 
 /// Plain text on the clipboard, if any.
+#[cfg(windows)]
 pub fn clipboard_get_text(hwnd: HWND) -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
@@ -363,6 +388,7 @@ pub fn clipboard_get_text(hwnd: HWND) -> Option<String> {
 }
 
 /// Open a web page in the default browser.
+#[cfg(windows)]
 pub fn open_url(url: &str) {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -375,9 +401,11 @@ pub fn open_url(url: &str) {
 
 /// Private clipboard format: the exact premultiplied pixels, so BetterPaint-to-BetterPaint
 /// paste keeps transparency even when other apps get a flattened image.
+#[cfg(windows)]
 const OWN_FORMAT: &str = "BetterPaint.Image.v1";
 
-fn encode_own(w: i32, h: i32, px: &[u32]) -> Vec<u8> {
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn encode_own(w: i32, h: i32, px: &[u32]) -> Vec<u8> {
     let mut v = Vec::with_capacity(8 + px.len() * 4);
     v.extend_from_slice(&(w as u32).to_le_bytes());
     v.extend_from_slice(&(h as u32).to_le_bytes());
@@ -387,7 +415,8 @@ fn encode_own(w: i32, h: i32, px: &[u32]) -> Vec<u8> {
     v
 }
 
-fn decode_own(b: &[u8]) -> Option<Image> {
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn decode_own(b: &[u8]) -> Option<Image> {
     let w = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?) as usize;
     let h = u32::from_le_bytes(b.get(4..8)?.try_into().ok()?) as usize;
     let n = w.checked_mul(h)?;
@@ -400,7 +429,7 @@ fn decode_own(b: &[u8]) -> Option<Image> {
 }
 
 /// What other apps receive on copy: the pixels composited onto `background` (opaque), or as-is.
-fn flatten(px: &[u32], background: Option<u32>) -> Vec<u32> {
+pub(crate) fn flatten(px: &[u32], background: Option<u32>) -> Vec<u32> {
     match background {
         Some(bg) => px.iter().map(|&p| crate::canvas::over(p, bg | 0xFF00_0000)).collect(),
         None => px.to_vec(),
@@ -409,6 +438,7 @@ fn flatten(px: &[u32], background: Option<u32>) -> Vec<u32> {
 
 /// Copy an image. With `background`, other apps get it flattened onto that color (what you see
 /// on the canvas) instead of transparent, which most apps would show on white.
+#[cfg(windows)]
 pub fn clipboard_set_image(hwnd: HWND, w: i32, h: i32, px: &[u32], background: Option<u32>) -> Result<(), String> {
     if w <= 0 || h <= 0 {
         return Ok(());
@@ -439,6 +469,7 @@ pub fn clipboard_set_image(hwnd: HWND, w: i32, h: i32, px: &[u32], background: O
 }
 
 /// Put plain text on the clipboard.
+#[cfg(windows)]
 pub fn clipboard_set_text(hwnd: HWND, text: &str) -> bool {
     const CF_UNICODETEXT: u32 = 13;
     let mut bytes: Vec<u8> = text.replace('\n', "\r\n").encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
@@ -456,6 +487,7 @@ pub fn clipboard_set_text(hwnd: HWND, text: &str) -> bool {
 
 // ---------------------------------------------------------------- dialogs
 
+#[cfg(windows)]
 fn filter(parts: &[&str]) -> Vec<u16> {
     let mut v = Vec::new();
     for p in parts {
@@ -466,6 +498,7 @@ fn filter(parts: &[&str]) -> Vec<u16> {
     v
 }
 
+#[cfg(windows)]
 pub fn save_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
     for (i, c) in suggested.encode_utf16().take(1000).enumerate() {
@@ -493,15 +526,72 @@ pub fn save_dialog(hwnd: HWND, suggested: &str) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
+/// "Save board as": a .bpaint file anywhere, starting in `dir` with `name` filled in.
+#[cfg(windows)]
+pub fn save_board_dialog(hwnd: HWND, name: &str, dir: &Path) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    for (i, c) in name.encode_utf16().take(1000).enumerate() {
+        buf[i] = c;
+    }
+    let flt = filter(&["BetterPaint board (*.bpaint)", "*.bpaint"]);
+    let ext = wide(crate::board::EXT);
+    let title = wide("Save board");
+    let _ = std::fs::create_dir_all(dir);
+    let initial = wide(&dir.to_string_lossy());
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = flt.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrInitialDir = initial.as_ptr();
+        ofn.lpstrDefExt = ext.as_ptr();
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+        if GetSaveFileNameW(&mut ofn) == 0 {
+            return None;
+        }
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+/// Move a file to the Recycle Bin (so it can be restored).
+#[cfg(windows)]
+pub fn recycle(path: &Path) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
+    let mut from = wide(&path.to_string_lossy());
+    from.push(0); // the list ends with a double null
+    let r = unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16;
+        SHFileOperationW(&mut op)
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!("Couldn't move {} to the Recycle Bin (error {r}).", file_name(path)))
+    }
+}
+
+#[cfg(windows)]
 pub fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
     let flt = filter(&[
+        "Boards and images (*.bpaint;*.png;*.jpg;*.bmp;*.gif;*.webp)",
+        "*.bpaint;*.png;*.jpg;*.jpeg;*.jfif;*.bmp;*.gif;*.webp",
+        "BetterPaint boards (*.bpaint)",
+        "*.bpaint",
         "Images (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)",
         "*.png;*.jpg;*.jpeg;*.jfif;*.bmp;*.gif;*.webp",
         "All files (*.*)",
         "*.*",
     ]);
-    let title = wide("Open image");
+    let title = wide("Open a board or an image");
     unsafe {
         let mut ofn: OPENFILENAMEW = std::mem::zeroed();
         ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -526,6 +616,7 @@ pub enum Answer {
     Cancel,
 }
 
+#[cfg(windows)]
 pub fn ask_save(hwnd: HWND, name: &str) -> Answer {
     let text = wide(&format!("Do you want to save changes to {name}?"));
     let cap = wide("BetterPaint");
@@ -537,6 +628,7 @@ pub fn ask_save(hwnd: HWND, name: &str) -> Answer {
     }
 }
 
+#[cfg(windows)]
 pub fn ask_yes_no_cancel(hwnd: HWND, msg: &str) -> Answer {
     use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION;
     let text = wide(msg);
@@ -548,6 +640,7 @@ pub fn ask_yes_no_cancel(hwnd: HWND, msg: &str) -> Answer {
     }
 }
 
+#[cfg(windows)]
 pub fn confirm(hwnd: HWND, msg: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONQUESTION, MB_OKCANCEL};
     let text = wide(msg);
@@ -555,6 +648,7 @@ pub fn confirm(hwnd: HWND, msg: &str) -> bool {
     unsafe { MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_OKCANCEL | MB_ICONQUESTION) == 1 }
 }
 
+#[cfg(windows)]
 pub fn error_box(hwnd: HWND, msg: &str) {
     let text = wide(msg);
     let cap = wide("BetterPaint");
@@ -563,6 +657,7 @@ pub fn error_box(hwnd: HWND, msg: &str) {
     }
 }
 
+#[cfg(windows)]
 pub fn info_box(hwnd: HWND, msg: &str) {
     let text = wide(msg);
     let cap = wide("BetterPaint");
@@ -571,108 +666,47 @@ pub fn info_box(hwnd: HWND, msg: &str) {
     }
 }
 
-// ---------------------------------------------------------------- settings
+// ---------------------------------------------------------------- folders
 
-#[derive(Clone, Debug)]
-pub struct Settings {
-    pub rect: Option<(i32, i32, i32, i32)>,
-    pub maximized: bool,
-    pub color: u32,
-    pub custom: u32,
-    pub brush: f32,
-    pub eraser: f32,
-    pub grid: bool,
-    /// Keep the canvas when closing (restored next time) instead of asking to save.
-    pub keep_canvas: bool,
-    /// Check GitHub for a newer version at startup.
-    pub auto_update: bool,
-    /// Allow evaluations through the Claude Code CLI (the user's Claude subscription).
-    pub use_claude_code: bool,
-    /// Offer to install when run from a download.
-    pub install_prompt: bool,
+pub use crate::settings::Settings;
+
+/// Where BetterPaint keeps settings, keys and the library index.
+#[cfg(windows)]
+pub fn app_data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("BetterPaint"))
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Settings {
-            rect: None,
-            maximized: false,
-            color: 0xFFFFFF,
-            custom: 0xFF8A3D,
-            brush: 3.0,
-            eraser: 24.0,
-            grid: false,
-            keep_canvas: true,
-            auto_update: true,
-            use_claude_code: true,
-            install_prompt: true,
+/// The user's Documents folder (follows OneDrive/redirected Documents).
+#[cfg(windows)]
+pub fn documents_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_Documents, 0, null_mut(), &mut p) == 0 && !p.is_null() {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            let s = OsString::from_wide(std::slice::from_raw_parts(p, len));
+            CoTaskMemFree(p as *const _);
+            return Some(PathBuf::from(s));
         }
     }
+    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Documents"))
 }
 
-fn settings_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("BetterPaint").join("settings.txt"))
+/// Default folder for new boards: Documents\BetterPaint.
+pub fn boards_dir() -> PathBuf {
+    documents_dir().unwrap_or_else(std::env::temp_dir).join("BetterPaint")
 }
 
-impl Settings {
-    pub fn load() -> Settings {
-        let mut s = Settings::default();
-        let Some(p) = settings_path() else { return s };
-        let Ok(text) = std::fs::read_to_string(p) else { return s };
-        for line in text.lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let v = v.trim();
-            match k.trim() {
-                "rect" => {
-                    let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                    if n.len() == 4 && n[2] > n[0] + 100 && n[3] > n[1] + 100 {
-                        s.rect = Some((n[0], n[1], n[2], n[3]));
-                    }
-                }
-                "maximized" => s.maximized = v == "1",
-                "color" => s.color = u32::from_str_radix(v, 16).unwrap_or(s.color) & 0xFF_FFFF,
-                "custom" => s.custom = u32::from_str_radix(v, 16).unwrap_or(s.custom) & 0xFF_FFFF,
-                "brush" => s.brush = v.parse::<f32>().unwrap_or(s.brush).clamp(1.0, 256.0),
-                "eraser" => s.eraser = v.parse::<f32>().unwrap_or(s.eraser).clamp(1.0, 512.0),
-                "grid" => s.grid = v == "1",
-                "keep_canvas" => s.keep_canvas = v == "1",
-                "auto_update" => s.auto_update = v == "1",
-                "use_claude_code" => s.use_claude_code = v == "1",
-                "install_prompt" => s.install_prompt = v == "1",
-                _ => {}
-            }
-        }
-        s
-    }
-
-    pub fn save(&self) {
-        let Some(p) = settings_path() else { return };
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let mut t = String::new();
-        if let Some((a, b, c, d)) = self.rect {
-            t += &format!("rect={a},{b},{c},{d}\n");
-        }
-        t += &format!(
-            "maximized={}\ncolor={:06X}\ncustom={:06X}\nbrush={}\neraser={}\ngrid={}\nkeep_canvas={}\nauto_update={}\nuse_claude_code={}\ninstall_prompt={}\n",
-            self.maximized as u8,
-            self.color,
-            self.custom,
-            self.brush,
-            self.eraser,
-            self.grid as u8,
-            self.keep_canvas as u8,
-            self.auto_update as u8,
-            self.use_claude_code as u8,
-            self.install_prompt as u8
-        );
-        let _ = std::fs::write(p, t);
-    }
+/// Open Explorer with `path` selected.
+#[cfg(windows)]
+pub fn show_in_folder(path: &Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn();
 }
 
 /// A Photoshop-style brush cursor: a 1px white circle outline of radius `r` (screen px) with a
 /// soft dark halo so it stays visible on any background. Hotspot at the center.
+#[cfg(windows)]
 pub fn ring_cursor(r: f32) -> windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR {
     use windows_sys::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -725,6 +759,9 @@ pub fn ring_cursor(r: f32) -> windows_sys::Win32::UI::WindowsAndMessaging::HCURS
 pub fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into())
 }
+
+#[cfg(target_os = "macos")]
+pub use crate::mac::platform::*;
 
 #[cfg(test)]
 mod tests {

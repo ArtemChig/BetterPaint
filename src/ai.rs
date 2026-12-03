@@ -1,31 +1,39 @@
-//! "Evaluate handwriting" with Claude. Two ways to sign in:
-//!  - an Anthropic API key (stored encrypted with Windows DPAPI, sent straight to the API), or
-//!  - the user's Claude subscription via the Claude Code CLI (`claude -p`); BetterPaint never
-//!    touches that login token itself.
+//! AI answers for "=" and "/", from Claude or ChatGPT. Two ways to sign in to each:
+//!  - an API key (stored encrypted: Windows DPAPI / the macOS Keychain; sent straight to the API), or
+//!  - the user's subscription through the official CLI (Claude Code `claude -p`, or `codex exec`);
+//!    BetterPaint never touches those login tokens itself.
 
 use std::io::{Read, Write};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{LocalFree, SIZE};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, GdiFlush, GetGlyphIndicesW,
     GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HFONT, TRANSPARENT,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
+#[cfg(target_os = "macos")]
+use crate::mac::w32::*;
 
 use crate::canvas::over;
 use crate::platform::{self, wide, Image};
 
 const MODEL: &str = "claude-opus-5-5";
 const API_VERSION: &str = "2026-10-21";
+#[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SYSTEM_PROMPT: &str = "You read handwritten math from a cropped image of a drawing canvas \
@@ -55,12 +63,13 @@ Drawing coordinates are pixels of the image: origin at the top-left, x to the ri
 image size and its margin. Put new marks in empty space (beside or below the content), never over existing writing \
 unless asked to mark it, and leave a gap of at least 25 px from existing strokes. To write an answer after a line of \
 writing, start it at or past the image's right edge (coordinates outside the image are fine; the canvas there is empty).\n\
-Item kinds: `text` (points: [[x, y]] = top-left corner; text; size = letter height in px, match the handwriting, usually \
-20 to 60); `line` and `arrow` (points: start and end; size = stroke width, 2 to 6); `rect` and `ellipse` (points: two \
-opposite corners of the bounding box); `path` (points: a polyline, e.g. a plotted curve, at least 2 points). `color` is \
+Points are objects {\"x\": ..., \"y\": ...}. Item kinds: `text` (points: [top-left corner]; text; size = letter height in \
+px, match the handwriting, usually 20 to 60); `line` and `arrow` (points: start and end; size = stroke width, 2 to 6); \
+`rect` and `ellipse` (points: two opposite corners of the bounding box); `path` (points: a polyline, e.g. a plotted \
+curve, at least 2 points). `color` is \
 \"#RRGGBB\"; light colors read well on the dark background (use \"#4ADE80\" green by default). Unused fields: text \"\" or size 0.";
 
-const ASK_SCHEMA: &str = r##"{"type":"object","properties":{"reply":{"type":"string"},"drawing":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["text","line","arrow","rect","ellipse","path"]},"points":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"text":{"type":"string"},"color":{"type":"string"},"size":{"type":"number"}},"required":["kind","points","text","color","size"],"additionalProperties":false}}},"required":["reply","drawing"],"additionalProperties":false}"##;
+const ASK_SCHEMA: &str = r##"{"type":"object","properties":{"reply":{"type":"string"},"drawing":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["text","line","arrow","rect","ellipse","path"]},"points":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false}},"text":{"type":"string"},"color":{"type":"string"},"size":{"type":"number"}},"required":["kind","points","text","color","size"],"additionalProperties":false}}},"required":["reply","drawing"],"additionalProperties":false}"##;
 
 /// What Claude is asked to do with the selected image.
 #[derive(Clone, Debug)]
@@ -159,8 +168,11 @@ fn ask_from_value(v: &serde_json::Value) -> Option<AskOut> {
                 ps.iter()
                     .take(4000)
                     .filter_map(|p| {
-                        let a = p.as_array()?;
-                        let (x, y) = (a.first()?.as_f64()?, a.get(1)?.as_f64()?);
+                        // {"x":..,"y":..} (the schema) or [x, y]
+                        let (x, y) = match p.as_array() {
+                            Some(a) => (a.first()?.as_f64()?, a.get(1)?.as_f64()?),
+                            None => (p.get("x")?.as_f64()?, p.get("y")?.as_f64()?),
+                        };
                         (x.is_finite() && y.is_finite()).then_some((x, y))
                     })
                     .collect()
@@ -192,16 +204,22 @@ pub struct EvalOut {
     pub note: String,
 }
 
-/// Which account answers evaluations.
+/// Which account answers.
 #[derive(Clone)]
 pub enum Backend {
-    ApiKey(String),
+    /// Anthropic API key.
+    AnthropicKey(String),
+    /// Claude subscription through the Claude Code CLI.
     ClaudeCode,
+    /// OpenAI API key.
+    OpenAIKey(String),
+    /// ChatGPT subscription through the Codex CLI.
+    Codex,
 }
 
-/// Claude Code sign-in state, from `claude auth status --json`.
+/// Sign-in state of a CLI (Claude Code or Codex).
 #[derive(Clone, Debug, Default)]
-pub struct ClaudeStatus {
+pub struct CliStatus {
     pub installed: bool,
     pub logged_in: bool,
     pub method: String,
@@ -213,19 +231,29 @@ pub struct ClaudeStatus {
 pub fn spawn(win: crate::bg::Win, id: u64, png: Vec<u8>, backend: Backend, task: Task) {
     crate::bg::spawn(win, move || {
         let res = match backend {
-            Backend::ApiKey(k) => run_api(&png, &k, &task),
+            Backend::AnthropicKey(k) => run_api(&png, &k, &task),
             Backend::ClaudeCode => run_cli(&png, &task),
+            Backend::OpenAIKey(k) => run_openai(&png, &k, &task),
+            Backend::Codex => run_codex(&png, &task),
         };
         crate::bg::Event::Eval(id, res.and_then(|v| task.parse(&v)))
     });
 }
 
-// ---------------------------------------------------------------- API key (DPAPI-encrypted)
+// ---------------------------------------------------------------- API keys (DPAPI-encrypted)
 
-fn key_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("BetterPaint").join("anthropic-key.bin"))
+use crate::settings::Provider;
+
+#[cfg(windows)]
+fn key_path(p: Provider) -> Option<PathBuf> {
+    let file = match p {
+        Provider::Claude => "anthropic-key.bin",
+        Provider::OpenAI => "openai-key.bin",
+    };
+    crate::platform::app_data_dir().map(|d| d.join(file))
 }
 
+#[cfg(windows)]
 fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
@@ -244,8 +272,9 @@ fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     }
 }
 
-pub fn save_api_key(key: &str) -> Result<(), String> {
-    let p = key_path().ok_or("APPDATA is not set")?;
+#[cfg(windows)]
+pub fn save_api_key(provider: Provider, key: &str) -> Result<(), String> {
+    let p = key_path(provider).ok_or("APPDATA is not set")?;
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -253,15 +282,43 @@ pub fn save_api_key(key: &str) -> Result<(), String> {
     std::fs::write(p, enc).map_err(|e| format!("Couldn't save the key: {e}"))
 }
 
-pub fn load_api_key() -> Option<String> {
-    let enc = std::fs::read(key_path()?).ok()?;
+#[cfg(windows)]
+pub fn load_api_key(provider: Provider) -> Option<String> {
+    let enc = std::fs::read(key_path(provider)?).ok()?;
     String::from_utf8(dpapi(&enc, false)?).ok().filter(|k| !k.is_empty())
 }
 
-pub fn delete_api_key() {
-    if let Some(p) = key_path() {
+#[cfg(windows)]
+pub fn delete_api_key(provider: Provider) {
+    if let Some(p) = key_path(provider) {
         let _ = std::fs::remove_file(p);
     }
+}
+
+// On macOS keys live in the login Keychain.
+#[cfg(target_os = "macos")]
+fn keychain_account(p: Provider) -> &'static str {
+    match p {
+        Provider::Claude => "anthropic-api-key",
+        Provider::OpenAI => "openai-api-key",
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn save_api_key(provider: Provider, key: &str) -> Result<(), String> {
+    security_framework::passwords::set_generic_password("BetterPaint", keychain_account(provider), key.as_bytes())
+        .map_err(|e| format!("Couldn't save the key in the Keychain: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn load_api_key(provider: Provider) -> Option<String> {
+    let v = security_framework::passwords::get_generic_password("BetterPaint", keychain_account(provider)).ok()?;
+    String::from_utf8(v).ok().filter(|k| !k.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+pub fn delete_api_key(provider: Provider) {
+    let _ = security_framework::passwords::delete_generic_password("BetterPaint", keychain_account(provider));
 }
 
 /// "sk-ant-…wxyz"
@@ -286,22 +343,345 @@ fn api_error(status: u32, body: &[u8]) -> String {
 }
 
 /// Check a pasted key with a free request (lists models; uses no tokens).
-pub fn validate_api_key(key: &str) -> Result<(), String> {
+pub fn validate_api_key(provider: Provider, key: &str) -> Result<(), String> {
     let key = key.trim();
-    if !key.starts_with("sk-ant-") || key.len() < 20 || key.chars().any(char::is_whitespace) {
-        return Err("That doesn't look like an Anthropic API key (they start with sk-ant-).".into());
+    if key.len() < 20 || key.chars().any(char::is_whitespace) {
+        return Err("That doesn't look like an API key.".into());
     }
+    match provider {
+        Provider::Claude => {
+            if !key.starts_with("sk-ant-") {
+                return Err("That doesn't look like an Anthropic API key (they start with sk-ant-).".into());
+            }
+            let r = crate::net::request(
+                "GET",
+                "https://api.anthropic.com/v1/models?limit=1",
+                &[("x-api-key", key), ("anthropic-version", API_VERSION)],
+                None,
+            )?;
+            if r.status == 200 {
+                Ok(())
+            } else {
+                Err(api_error(r.status, &r.body))
+            }
+        }
+        Provider::OpenAI => {
+            if !key.starts_with("sk-") || key.starts_with("sk-ant-") {
+                return Err("That doesn't look like an OpenAI API key (they start with sk-).".into());
+            }
+            let auth = format!("Bearer {key}");
+            let r = crate::net::request("GET", "https://api.openai.com/v1/models", &[("Authorization", &auth)], None)?;
+            if r.status == 200 {
+                Ok(())
+            } else {
+                Err(openai_error(r.status, &r.body))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- OpenAI (API key)
+
+/// OpenAI's flagship model (Responses API, image input + structured outputs).
+const OPENAI_MODEL: &str = "gpt-6.2-astra";
+
+fn openai_error(status: u32, body: &[u8]) -> String {
+    let msg = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_string))
+        .unwrap_or_default();
+    match status {
+        401 => "Your OpenAI API key was rejected. Paste a valid key in Settings.".into(),
+        403 => format!("This OpenAI key isn't allowed to do that. {msg}"),
+        429 => format!("OpenAI rate limit or quota reached. {msg}"),
+        500..=599 => "OpenAI is having trouble right now. Try again in a moment.".into(),
+        _ => format!("OpenAI API error {status}. {msg}"),
+    }
+}
+
+fn run_openai(png: &[u8], key: &str, task: &Task) -> Result<serde_json::Value, String> {
+    let schema: serde_json::Value = serde_json::from_str(task.schema()).map_err(|e| e.to_string())?;
+    let body = serde_json::json!({
+        "model": OPENAI_MODEL,
+        "instructions": task.system(),
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": task.user_text()},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{}", base64(png)), "detail": "high"}
+            ]
+        }],
+        "reasoning": {"effort": "medium"},
+        "max_output_tokens": 16000,
+        "text": {"format": {"type": "json_schema", "name": "betterpaint_answer", "schema": schema, "strict": true}}
+    });
+    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let auth = format!("Bearer {key}");
     let r = crate::net::request(
-        "GET",
-        "https://api.anthropic.com/v1/models?limit=1",
-        &[("x-api-key", key), ("anthropic-version", API_VERSION)],
-        None,
+        "POST",
+        "https://api.openai.com/v1/responses",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&bytes),
     )?;
-    if r.status == 200 {
-        Ok(())
-    } else {
-        Err(api_error(r.status, &r.body))
+    if r.status != 200 {
+        return Err(openai_error(r.status, &r.body));
     }
+    parse_openai_response(&r.body)
+}
+
+/// The structured-output object from a Responses API reply.
+pub fn parse_openai_response(body: &[u8]) -> Result<serde_json::Value, String> {
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| "Unexpected reply from the OpenAI API.".to_string())?;
+    if v.get("status").and_then(|s| s.as_str()) == Some("incomplete") {
+        let why = v.pointer("/incomplete_details/reason").and_then(|r| r.as_str()).unwrap_or("unknown");
+        return Err(if why == "max_output_tokens" {
+            "ChatGPT's answer was too long and got cut off. Try a narrower question.".into()
+        } else {
+            format!("ChatGPT didn't finish its answer ({why}).")
+        });
+    }
+    let mut text = String::new();
+    for item in v.get("output").and_then(|o| o.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
+        if item.get("type").and_then(|t| t.as_str()) != Some("message") {
+            continue;
+        }
+        for part in item.get("content").and_then(|c| c.as_array()).map(|a| a.as_slice()).unwrap_or(&[]) {
+            match part.get("type").and_then(|t| t.as_str()) {
+                Some("output_text") => text.push_str(part.get("text").and_then(|t| t.as_str()).unwrap_or("")),
+                Some("refusal") => return Err("ChatGPT declined to answer about this selection.".into()),
+                _ => {}
+            }
+        }
+    }
+    serde_json::from_str::<serde_json::Value>(text.trim())
+        .ok()
+        .filter(|j| j.is_object())
+        .ok_or_else(|| "ChatGPT's answer wasn't in the expected format.".into())
+}
+
+// ---------------------------------------------------------------- Codex (ChatGPT subscription)
+
+/// The Codex CLI (`codex`), which signs in with a ChatGPT plan.
+pub fn find_codex() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) { &["codex.exe", "codex.cmd"] } else { &["codex"] };
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for n in names {
+                let p = dir.join(n);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if let Some(a) = std::env::var_os("APPDATA") {
+        extra.push(PathBuf::from(a).join("npm").join("codex.cmd"));
+    }
+    if let Some(h) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let h = PathBuf::from(h);
+        extra.push(h.join(".local").join("bin").join(if cfg!(windows) { "codex.exe" } else { "codex" }));
+        extra.push(h.join(".codex").join("bin").join(if cfg!(windows) { "codex.exe" } else { "codex" }));
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        extra.push(PathBuf::from(h).join(".npm-global/bin/codex"));
+    }
+    extra.push(PathBuf::from("/opt/homebrew/bin/codex"));
+    extra.push(PathBuf::from("/usr/local/bin/codex"));
+    extra.into_iter().find(|p| p.is_file())
+}
+
+/// `codex login status` (exit code 0 = signed in).
+pub fn codex_status() -> CliStatus {
+    let Some(exe) = find_codex() else { return CliStatus::default() };
+    let mut st = CliStatus { installed: true, ..Default::default() };
+    let mut cmd = Command::new(exe);
+    cmd.args(["login", "status"]).current_dir(std::env::temp_dir()).stdin(Stdio::null());
+    hide_window(&mut cmd);
+    if let Ok(o) = cmd.output() {
+        let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        st.logged_in = o.status.success() && !text.to_ascii_lowercase().contains("not logged in");
+        let lower = text.to_ascii_lowercase();
+        st.method = if lower.contains("chatgpt") {
+            "ChatGPT".into()
+        } else if lower.contains("api key") {
+            "API key".into()
+        } else {
+            String::new()
+        };
+    }
+    st
+}
+
+/// Open Codex's browser sign-in ("Sign in with ChatGPT") in its own terminal window.
+pub fn codex_login(win: crate::bg::Win) {
+    crate::bg::spawn(win, move || {
+        if let Some(exe) = find_codex() {
+            run_in_terminal(&exe, &["login"], || codex_status().logged_in);
+        }
+        crate::bg::Event::Codex(codex_status())
+    });
+}
+
+/// Run a CLI's interactive sign-in where the user can see it (a console window on Windows,
+/// Terminal on macOS) and return once it's done (or `done()` reports success).
+#[cfg(windows)]
+fn run_in_terminal(exe: &std::path::Path, args: &[&str], _done: impl Fn() -> bool) {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    new_console(&mut cmd);
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = child.wait();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_in_terminal(exe: &std::path::Path, args: &[&str], done: impl Fn() -> bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let script = std::env::temp_dir().join(format!("betterpaint-signin-{}.command", std::process::id()));
+    let line = std::iter::once(q(&exe.to_string_lossy())).chain(args.iter().map(|a| q(a))).collect::<Vec<_>>().join(" ");
+    let body = format!("#!/bin/zsh\nexport PATH={}\n{line}\necho\necho 'You can close this window.'\n", q(&cli_path()));
+    if std::fs::write(&script, body).is_err() {
+        return;
+    }
+    let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700));
+    if Command::new("/usr/bin/open").args(["-a", "Terminal"]).arg(&script).status().is_err() {
+        return;
+    }
+    // Terminal runs it on its own; wait (up to 10 minutes) until the sign-in shows up.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(600) {
+        std::thread::sleep(Duration::from_secs(3));
+        if done() {
+            break;
+        }
+    }
+    let _ = std::fs::remove_file(&script);
+}
+
+/// Answer through `codex exec` (non-interactive, read-only sandbox, image attached).
+fn run_codex(png: &[u8], task: &Task) -> Result<serde_json::Value, String> {
+    let exe = find_codex().ok_or("The Codex CLI isn't installed. Install it and sign in with ChatGPT (see Settings).")?;
+    let dir = std::env::temp_dir().join(format!("betterpaint-codex-{}-{}", std::process::id(), crate::library::now()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let cleanup = |d: &PathBuf| {
+        let _ = std::fs::remove_dir_all(d);
+    };
+    let img = dir.join("selection.png");
+    let schema = dir.join("schema.json");
+    let out = dir.join("answer.json");
+    std::fs::write(&img, png).map_err(|e| e.to_string())?;
+    std::fs::write(&schema, task.schema()).map_err(|e| e.to_string())?;
+    let prompt = format!(
+        "{}\n\n{}\n\nThe image is attached. Answer directly from it: do not run commands, read files or browse. \
+Reply with only the JSON object described by the output schema.",
+        task.system(),
+        task.user_text()
+    );
+    let mut cmd = Command::new(exe);
+    cmd.arg("exec")
+        .arg("--skip-git-repo-check")
+        .args(["--sandbox", "read-only"])
+        .arg("--image")
+        .arg(&img)
+        .arg("--output-schema")
+        .arg(&schema)
+        .arg("--output-last-message")
+        .arg(&out)
+        .arg("-")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start Codex: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+    let (status, _stdout, stderr) = wait_with_timeout(child, Duration::from_secs(180))?;
+    let answer = std::fs::read_to_string(&out).unwrap_or_default();
+    cleanup(&dir);
+    if !status {
+        let detail = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string();
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("login") || lower.contains("logged in") || lower.contains("auth") {
+            return Err("Codex isn't signed in. Open Settings and click Sign in with ChatGPT.".into());
+        }
+        return Err(format!("Codex couldn't answer. {detail}"));
+    }
+    let t = answer.trim();
+    let t = t.strip_prefix("```json").or_else(|| t.strip_prefix("```")).unwrap_or(t).trim_end_matches("```").trim();
+    serde_json::from_str::<serde_json::Value>(t)
+        .ok()
+        .filter(|j| j.is_object())
+        .ok_or_else(|| "ChatGPT's answer wasn't in the expected format.".into())
+}
+
+/// Wait for a child with a timeout; returns (success, stdout, stderr).
+fn wait_with_timeout(mut child: std::process::Child, limit: Duration) -> Result<(bool, String, String), String> {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(o) = stdout.as_mut() {
+            let _ = o.read_to_string(&mut s);
+        }
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    let start = Instant::now();
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) if start.elapsed() > limit => {
+                let _ = child.kill();
+                return Err("The AI took too long to answer. Try a smaller selection.".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    Ok((ok, out_t.join().unwrap_or_default(), err_t.join().unwrap_or_default()))
+}
+
+/// Prepare a background CLI run: no console window on Windows.
+#[cfg(windows)]
+fn hide_window(cmd: &mut Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+/// Prepare a background CLI run: apps started from the Dock get a bare PATH, so add the places
+/// where Homebrew, npm and the CLI installers put things (Node-based CLIs need `node`).
+#[cfg(target_os = "macos")]
+fn hide_window(cmd: &mut Command) {
+    cmd.env("PATH", cli_path());
+}
+
+#[cfg(target_os = "macos")]
+fn cli_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<String> = [".local/bin", ".claude/local", ".npm-global/bin", ".bun/bin", ".volta/bin", ".codex/bin"]
+        .iter()
+        .map(|d| format!("{home}/{d}"))
+        .collect();
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].iter().map(|s| s.to_string()));
+    if let Ok(p) = std::env::var("PATH") {
+        dirs.extend(p.split(':').map(String::from));
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| !d.is_empty() && seen.insert(d.clone()));
+    dirs.join(":")
+}
+
+#[cfg(windows)]
+fn new_console(cmd: &mut Command) {
+    cmd.creation_flags(CREATE_NEW_CONSOLE);
 }
 
 fn run_api(png: &[u8], key: &str, task: &Task) -> Result<serde_json::Value, String> {
@@ -367,15 +747,13 @@ pub fn parse_api_response(body: &[u8]) -> Result<serde_json::Value, String> {
 // ---------------------------------------------------------------- Claude Code (subscription)
 
 /// `claude auth status --json`
-pub fn claude_status() -> ClaudeStatus {
-    let Some(exe) = find_claude() else { return ClaudeStatus::default() };
-    let out = Command::new(exe)
-        .args(["auth", "status", "--json"])
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let mut st = ClaudeStatus { installed: true, ..Default::default() };
+pub fn claude_status() -> CliStatus {
+    let Some(exe) = find_claude() else { return CliStatus::default() };
+    let mut cmd = Command::new(exe);
+    cmd.args(["auth", "status", "--json"]).current_dir(std::env::temp_dir()).stdin(Stdio::null());
+    hide_window(&mut cmd);
+    let out = cmd.output();
+    let mut st = CliStatus { installed: true, ..Default::default() };
     if let Ok(o) = out {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -392,26 +770,34 @@ pub fn claude_status() -> ClaudeStatus {
 pub fn claude_login(win: crate::bg::Win) {
     crate::bg::spawn(win, move || {
         if let Some(exe) = find_claude() {
-            if let Ok(mut child) = Command::new(exe).args(["auth", "login", "--claudeai"]).creation_flags(CREATE_NEW_CONSOLE).spawn() {
-                let _ = child.wait();
-            }
+            run_in_terminal(&exe, &["auth", "login", "--claudeai"], || claude_status().logged_in);
         }
         crate::bg::Event::Claude(claude_status())
     });
 }
 
 pub fn find_claude() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            let p = dir.join("claude.exe");
+            let p = dir.join(name);
             if p.is_file() {
                 return Some(p);
             }
         }
     }
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
-    let p = home.join(".local").join("bin").join("claude.exe");
-    p.is_file().then_some(p)
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)?;
+    let mut candidates = vec![home.join(".local").join("bin").join(name)];
+    if !cfg!(windows) {
+        candidates.extend([
+            home.join(".claude/local/claude"),
+            home.join(".npm-global/bin/claude"),
+            home.join(".bun/bin/claude"),
+            PathBuf::from("/opt/homebrew/bin/claude"),
+            PathBuf::from("/usr/local/bin/claude"),
+        ]);
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn base64(data: &[u8]) -> String {
@@ -469,7 +855,7 @@ pub fn prepare_png(px: &[u32], w: i32, h: i32, bg: u32) -> Result<Prepared, Stri
 
 fn run_cli(png: &[u8], task: &Task) -> Result<serde_json::Value, String> {
     let exe = find_claude().ok_or(
-        "Claude Code isn't installed (claude.exe not found). Install it from claude.com/code and sign in, then try again.",
+        "Claude Code isn't installed (the claude command wasn't found). Install it from claude.com/code and sign in, then try again.",
     )?;
     let msg = serde_json::json!({
         "type": "user",
@@ -481,7 +867,8 @@ fn run_cli(png: &[u8], task: &Task) -> Result<serde_json::Value, String> {
             ]
         }
     });
-    let mut child = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    cmd
         .args([
             "-p",
             "--input-format",
@@ -503,10 +890,9 @@ fn run_cli(png: &[u8], task: &Task) -> Result<serde_json::Value, String> {
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Couldn't start Claude Code: {e}"))?;
+        .stderr(Stdio::piped());
+    hide_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start Claude Code: {e}"))?;
     {
         let mut stdin = child.stdin.take().ok_or("no stdin")?;
         let line = format!("{msg}\n");
@@ -763,7 +1149,7 @@ mod tests {
         assert!(parse_api_response(refused).unwrap_err().contains("declined"));
         assert!(parse_api_response(b"not json").is_err());
         assert_eq!(mask_key("sk-ant-api03-abcdefghijklmnop-WXYZ"), "sk-ant-\u{2026}WXYZ");
-        assert!(validate_api_key("hello").is_err());
+        assert!(validate_api_key(Provider::Claude, "hello").is_err());
     }
 
     /// Live check of the "/" pipeline through Claude Code (uses a little Claude usage).
@@ -781,6 +1167,21 @@ mod tests {
             let Answer::Ask(a) = task.parse(&v).unwrap() else { panic!() };
             println!("\nQ: {q}  ({:.1}s)\nreply: {}\ndrawing: {:?}", t.elapsed().as_secs_f32(), a.reply, a.drawing);
         }
+    }
+
+    #[test]
+    fn parses_openai_responses() {
+        let ok = br##"{"status":"completed","output":[{"type":"reasoning","summary":[]},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"{\"reply\":\"x = 4\",\"drawing\":[{\"kind\":\"text\",\"points\":[{\"x\":350,\"y\":55}],\"text\":\"x = 4\",\"color\":\"#4ADE80\",\"size\":40}]}","annotations":[]}]}]}"##;
+        let v = parse_openai_response(ok).unwrap();
+        let task = Task::Ask { question: "q".into(), img_w: 400, img_h: 120, pad: 24 };
+        let Answer::Ask(a) = task.parse(&v).unwrap() else { panic!() };
+        assert_eq!(a.reply, "x = 4");
+        assert_eq!(a.drawing[0].points, vec![(350.0, 55.0)], "{{x,y}} points parse");
+        let refusal = br#"{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"no"}]}]}"#;
+        assert!(parse_openai_response(refusal).unwrap_err().contains("declined"));
+        let cut = br#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}"#;
+        assert!(parse_openai_response(cut).unwrap_err().contains("cut off"));
+        assert!(validate_api_key(Provider::OpenAI, "sk-ant-api03-xxxxxxxxxxxxxxxxxxxx").is_err());
     }
 
     #[test]

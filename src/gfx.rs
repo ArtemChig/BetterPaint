@@ -256,6 +256,52 @@ impl Painter {
         self.polyline(&[a, b], width, c, alpha);
     }
 
+    /// Draw a premultiplied ARGB image scaled into `dest` (bilinear), clipped to `clip_to` and
+    /// rounded by `radius`.
+    pub fn image(&mut self, px: &[u32], iw: i32, ih: i32, dest: FRect, radius: f32) {
+        if iw <= 0 || ih <= 0 || dest.w <= 0.0 || dest.h <= 0.0 {
+            return;
+        }
+        let r = self.bbox(dest).intersect(&dest.to_irect());
+        let (sx, sy) = (iw as f32 / dest.w, ih as f32 / dest.h);
+        let at = |x: i32, y: i32| px[(y.clamp(0, ih - 1) * iw + x.clamp(0, iw - 1)) as usize];
+        for y in r.y0..r.y1 {
+            let fy = (y as f32 + 0.5 - dest.y) * sy - 0.5;
+            let y0 = fy.floor();
+            let ty = ((fy - y0) * 256.0) as u32;
+            for x in r.x0..r.x1 {
+                let cov = (0.5 - sd_rrect(x as f32 + 0.5, y as f32 + 0.5, dest, radius)).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let fx = (x as f32 + 0.5 - dest.x) * sx - 0.5;
+                let x0 = fx.floor();
+                let tx = ((fx - x0) * 256.0) as u32;
+                let (xi, yi) = (x0 as i32, y0 as i32);
+                let lerp = |a: u32, b: u32, t: u32| -> u32 {
+                    let mut o = 0;
+                    for s in [0, 8, 16, 24] {
+                        let (ca, cb) = ((a >> s) & 255, (b >> s) & 255);
+                        o |= ((ca * (256 - t) + cb * t) >> 8) << s;
+                    }
+                    o
+                };
+                let top = lerp(at(xi, yi), at(xi + 1, yi), tx);
+                let bot = lerp(at(xi, yi + 1), at(xi + 1, yi + 1), tx);
+                let p = lerp(top, bot, ty);
+                let a = ((p >> 24) as f32 * cov) as u32;
+                if a == 0 {
+                    continue;
+                }
+                // un-premultiply for the opaque framebuffer blend
+                let pa = (p >> 24).max(1);
+                let un = |c: u32| ((c * 255 + pa / 2) / pa).min(255);
+                let rgb = (un((p >> 16) & 255) << 16) | (un((p >> 8) & 255) << 8) | un(p & 255);
+                self.blend(x, y, rgb, a.min(255));
+            }
+        }
+    }
+
     /// Polyline drawn as a single shape (no double blending at the joints).
     pub fn polyline(&mut self, pts: &[(f32, f32)], width: f32, c: u32, alpha: f32) {
         if pts.is_empty() {

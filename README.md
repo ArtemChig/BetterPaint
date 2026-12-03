@@ -1,54 +1,80 @@
 # BetterPaint
 
-**A better Paint for solving math problems, with your Claude built in.**
+**A better Paint for solving math problems, with your Claude or ChatGPT built in.**
 
-Write math with your mouse on an infinite dark canvas, paste in problem screenshots, sketch diagrams — then select your handwriting and press **=**. Claude reads it and writes the answer right next to it. Or press **/** and ask anything about the selection: Claude answers in a side card, and draws on the canvas only when you ask it to.
+Write math with your mouse on an infinite dark canvas, paste in problem screenshots, sketch diagrams — then select your handwriting and press **=**. The AI reads it and writes the answer right next to it. Or press **/** and ask anything about the selection: the answer appears in a side card, and the AI draws on the canvas only when you ask it to.
 
 ![BetterPaint: handwritten 7×8 answered with 56, a physics problem answered with a = 3.04 m/s², and a force diagram](docs/screenshot.jpg)
 
 ## Download
 
-**[⬇ Download BetterPaint.exe](https://github.com/ArtemChig/BetterPaint/releases/latest/download/BetterPaint.exe)** — Windows 10/11 (64-bit), about 1.7 MB.
+### Windows 10/11
 
-1. Run `BetterPaint.exe` and choose **Yes** to install it (no admin rights needed).
+**[⬇ Download BetterPaint-Setup.exe](https://github.com/ArtemChig/BetterPaint/releases/latest/download/BetterPaint-Setup.exe)** (64-bit, about 2 MB)
+
+1. Run it and click **Install** (no admin rights needed; tick the box for a desktop shortcut).
 2. From then on: press **Win**, type **bett**, hit **Enter**.
 
-Windows SmartScreen may warn about an unrecognized app because BetterPaint isn't code-signed. Click **More info → Run anyway**.
+Windows SmartScreen may warn about an unrecognized app because BetterPaint isn't code-signed: click **More info → Run anyway**.
 
-**Updates:** BetterPaint checks this repository for new releases. When one is out, a small **Update** button appears in the top-right corner. Click it and BetterPaint downloads the new version and restarts, with your canvas intact.
+### macOS 11 or later (Apple Silicon and Intel)
+
+**[⬇ Download BetterPaint-macOS.dmg](https://github.com/ArtemChig/BetterPaint/releases/latest/download/BetterPaint-macOS.dmg)**
+
+1. Open the .dmg and drag **BetterPaint** into **Applications**.
+2. BetterPaint isn't notarized by Apple, so the first launch needs one extra step:
+   - macOS 15 and later: open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+   - macOS 14 and earlier: right-click BetterPaint in Applications → **Open** → **Open**.
+
+On the Mac, shortcuts use **⌘** where Windows uses Ctrl (⌘Z, ⌘S, ⌘-scroll to zoom), Control-click is a right click, and trackpads scroll with two fingers and zoom with a pinch.
+
+### Updates
+
+You only download once. BetterPaint checks this repository for new releases; when one is out, a small **Update** button appears in the top-right corner. Click it and BetterPaint downloads the new version and restarts on the board you were working on.
+
+## Boards and the Library
+
+Every board is a `.bpaint` file — like Photoshop's `.psd`, it can live in any folder, and BetterPaint remembers where.
+
+- **A fresh board every time you open BetterPaint.** Your work is saved automatically (into `Documents/BetterPaint` until you give it a place of your own), so there are no "save?" prompts. Prefer prompts? Turn autosave off in Settings.
+- **The Library** (grid button on the toolbar, or `Ctrl+L`) shows all your boards with previews and when you last opened them. Click one to open it; hover to **Rename** it, show it in its **Folder**, or **Delete** it (to the Recycle Bin / Trash).
+- `Ctrl+S` saves, `Ctrl+Shift+S` saves the board somewhere else, `Ctrl+O` opens a board (or pulls an image onto the current one), `Ctrl+E` exports a PNG. On Windows, double-clicking a `.bpaint` file opens it.
 
 ## Why it's better than Paint for math
 
 - **Infinite canvas** — no edges; draw anywhere, scroll and zoom freely.
-- **Paste anything** — `Ctrl+V` pastes screenshots (`Win+Shift+S`), images copied from browsers and apps, or image files copied in Explorer. Drag-and-drop works too.
-- **Transparent canvas, dark theme** — empty space is transparent (saved PNGs keep it), shown on a dark background that's easy on the eyes.
-- **Claude evaluates your handwriting** — select an expression or a whole word problem and press `=`.
-- **Ask Claude about anything you selected** — press `/`, type a question ("is step 2 right?", "label the forces", "solve it and write the answer here"). The text answer appears in a card next to the selection; Claude draws on the canvas only when your question asks for it, as one undoable step.
+- **Paste anything** — `Ctrl+V` pastes screenshots, images copied from browsers and apps, or image files. Drag-and-drop works too.
+- **Transparent canvas, dark theme** — empty space is transparent (exported PNGs keep it), shown on a dark background that's easy on the eyes.
+- **The AI evaluates your handwriting** — select an expression or a whole word problem and press `=`.
+- **Ask about anything you selected** — press `/`, type a question ("is step 2 right?", "label the forces", "solve it and write the answer here"). The text answer appears in a card next to the selection; the AI draws on the canvas only when your question asks for it, as one undoable step.
 - **Copy what you see** — `Ctrl+C` pastes into chats and documents with the dark canvas background, so white handwriting stays visible (`Ctrl+Shift+C` copies with transparency).
-- **Never lose your work** — the canvas is kept when you close BetterPaint and comes back next time (you can switch this off to get Paint-style "save?" prompts).
-- **Fast** — native Rust + Win32, opens in about 40 ms.
+- **Fast** — native Rust, opens in milliseconds.
 - **The basics, done well** — brush, eraser (or right-drag with any tool), box select / move / duplicate, line, arrow, rectangle, ellipse, colors, undo/redo, a Photoshop-style brush cursor, and an optional grid.
 
-## Use your Claude
+## Use your Claude or ChatGPT
 
-Open **Settings** (gear icon, or `Ctrl+,`) and sign in one of two ways:
+Open **Settings** (gear icon, or `Ctrl+,`), choose **Claude** or **ChatGPT** under *Answer with*, and sign in one of two ways:
 
 | | How | Billing |
 |---|---|---|
-| **Claude subscription** (Pro/Max) | Install [Claude Code](https://code.claude.com/docs/en/setup), then click **Sign in with Claude** in Settings. BetterPaint runs Claude Code in the background; it never sees your login. | Counts toward your plan's usage |
-| **Anthropic API key** | Copy a key from [console.anthropic.com](https://console.anthropic.com), click **Paste API key**. It's checked, then stored encrypted for your Windows account (DPAPI). | Pay-as-you-go API billing |
+| **Claude subscription** (Pro/Max) | Install [Claude Code](https://code.claude.com/docs/en/setup), then click **Sign in with Claude**. | Your plan's usage |
+| **ChatGPT subscription** (Plus/Pro…) | Install the [Codex CLI](https://github.com/openai/codex#quickstart) (`npm install -g @openai/codex`, or `brew install --cask codex` on a Mac), then click **Sign in with ChatGPT**. | Your plan's usage |
+| **Anthropic API key** | Copy a key from [console.anthropic.com](https://console.anthropic.com), click **Paste API key**. | Pay-as-you-go |
+| **OpenAI API key** | Copy a key from [platform.openai.com](https://platform.openai.com/api-keys), click **Paste API key**. | Pay-as-you-go |
 
-If both are set up, the API key is used. Answers come from Claude Opus 5.5. Only the area you select is sent (with your question, for `/`), and only when you press `=` or ask.
+With a subscription, BetterPaint runs the official CLI in the background and never sees your login. API keys are checked, then stored encrypted (Windows DPAPI / the macOS Keychain). If both are set up for the chosen AI, the API key is used. Only the area you select is sent (with your question, for `/`), and only when you press `=` or ask. API answers come from Claude Opus 5.5 or GPT-6.2 Astra; subscriptions use the CLI's default model.
 
 ## Shortcuts
+
+On a Mac, read `Ctrl` as `⌘` and `Alt` as `⌥`.
 
 | Key | Action |
 |---|---|
 | `B` / `E` | Brush / eraser (right-drag erases with any drawing tool) |
 | `S` | Select — drag inside a selection to move it, `Ctrl`+drag to duplicate |
 | `L` `A` `R` `O` | Line, arrow, rectangle, ellipse (hold `Shift` to snap) |
-| `=` | Evaluate the selected handwriting with Claude |
-| `/` | Ask Claude a question about the selection (`Enter` asks, `Shift+Enter` new line, `Esc` cancels) |
+| `=` | Evaluate the selected handwriting |
+| `/` | Ask a question about the selection (`Enter` asks, `Shift+Enter` new line, `Esc` cancels) |
 | `1`…`0` | Palette colors · `Alt`+click picks a color from the canvas |
 | `[` `]` | Brush size (or `Alt`+wheel) |
 | Wheel / `Shift`+wheel | Scroll / scroll sideways |
@@ -58,28 +84,35 @@ If both are set up, the API key is used. Answers come from Claude Opus 5.5. Only
 | `Ctrl+Shift+C` | Copy the selection with a transparent background |
 | `Ctrl+A`, `Delete` | Select everything, delete selection |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
-| `Ctrl+S` / `Ctrl+Shift+S` | Save as PNG (with transparency) / save as |
-| `Ctrl+O` / `Ctrl+N` | Open or insert an image / new canvas |
+| `Ctrl+L` | Library of all your boards |
+| `Ctrl+N` / `Ctrl+O` | New board / open a board or image |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save the board / save it somewhere else |
+| `Ctrl+E` | Export as PNG |
 | `Ctrl+,` | Settings |
 | `F1` | All shortcuts |
 
 ## Build from source
 
-Needs [Rust](https://rustup.rs) (stable) on Windows.
+Needs [Rust](https://rustup.rs) (stable).
+
+On Windows:
 
 ```powershell
-cargo test --bin BetterPaint   # engine, rendering, AI-parsing and session tests
-.\build.ps1                    # release build -> dist\BetterPaint.exe (icon + manifest embedded)
+cargo test --bin BetterPaint   # engine, rendering, boards, AI-parsing tests
+.\build.ps1                    # release build -> dist\BetterPaint.exe and dist\BetterPaint-Setup.exe
 .\install.ps1                  # install your build for the current user
 ```
 
-Releasing a new version: bump `version` in `Cargo.toml`, commit, then run `.\release.ps1 "what changed"`. It tags the commit, pushes, and publishes `BetterPaint.exe` as a GitHub release; installed copies then offer the update.
+On a Mac, `cargo run --release` runs it; `.github/workflows/macos-app.yml` shows how the `.app` and `.dmg` are put together.
 
-Code map: `src/canvas.rs` (sparse tile canvas, strokes, undo) · `src/render.rs` (multithreaded compositing, mipmaps) · `src/app.rs` (input, tools, frames) · `src/ui.rs` (toolbar, Settings, overlays) · `src/ai.rs` (Claude: API key and Claude Code) · `src/update.rs`, `src/install.rs`, `src/session.rs`, `src/net.rs` (updates, self-install, kept canvas, HTTPS).
+Releasing a new version: bump `version` in `Cargo.toml`, commit, then run `.\release.ps1 "what changed"` on Windows. It tags the commit, pushes, and publishes the Windows files as a GitHub release; GitHub Actions then builds the macOS app and attaches `BetterPaint-macOS.dmg` and `.zip`. Installed copies on both systems then offer the update.
+
+Code map: `src/canvas.rs` (sparse tile canvas, strokes, undo) · `src/render.rs` (multithreaded compositing, mipmaps) · `src/app.rs` (input, tools, frames) · `src/ui.rs` (toolbar, Library, Settings, overlays) · `src/board.rs`, `src/library.rs` (.bpaint files and the Library) · `src/ai.rs` (Claude and ChatGPT: API keys and CLIs) · `src/update.rs`, `src/install.rs`, `src/net.rs` (updates, installer, HTTPS) · `src/mac/` (the macOS window, text and input layer).
 
 ## Uninstall
 
-Windows **Settings → Apps → Installed apps → BetterPaint → Uninstall**. This removes the app, its Start menu entry, settings, kept canvas and saved API key.
+- **Windows:** Settings → Apps → Installed apps → BetterPaint → Uninstall. This removes the app, its Start menu entry, settings and saved API keys. Your boards are kept.
+- **macOS:** drag BetterPaint from Applications to the Trash. Settings live in `~/Library/Application Support/BetterPaint`; saved API keys are in the Keychain under "BetterPaint". Your boards are kept.
 
 ## License
 

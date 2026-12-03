@@ -1,9 +1,11 @@
-//! Keeps the canvas between runs (and across self-updates) in a compact tile dump.
+//! Reads the canvas that versions before 1.2 kept between runs, so it can become a board.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 
-use crate::canvas::{compress, decompress, Canvas, Tile};
+#[cfg(test)]
+use crate::canvas::compress;
+use crate::canvas::{decompress, Canvas, Tile};
 
 const MAGIC: &[u8; 8] = b"BPSESS01";
 
@@ -12,11 +14,12 @@ pub struct Session {
     pub ox: f64,
     pub oy: f64,
     pub zoom: f64,
+    #[allow(dead_code)]
     pub file_path: Option<PathBuf>,
 }
 
 pub fn path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("BetterPaint").join("session.bin"))
+    crate::platform::app_data_dir().map(|d| d.join("session.bin"))
 }
 
 pub fn clear() {
@@ -25,23 +28,7 @@ pub fn clear() {
     }
 }
 
-pub fn save(canvas: &Canvas, ox: f64, oy: f64, zoom: f64, file_path: Option<&PathBuf>) -> Result<(), String> {
-    let p = path().ok_or("APPDATA is not set")?;
-    if canvas.tiles.is_empty() {
-        clear();
-        return Ok(());
-    }
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let out = encode(canvas, ox, oy, zoom, file_path);
-    let tmp = p.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(&out).map_err(|e| e.to_string())?;
-    drop(f);
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
-}
-
+#[cfg(test)]
 fn encode(canvas: &Canvas, ox: f64, oy: f64, zoom: f64, file_path: Option<&PathBuf>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(1 << 16);
     out.extend_from_slice(MAGIC);

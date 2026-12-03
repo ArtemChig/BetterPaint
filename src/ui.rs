@@ -2,11 +2,15 @@
 
 use std::hash::{Hash, Hasher};
 
-use windows_sys::Win32::Foundation::SIZE;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{RECT, SIZE};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{
     DrawTextW, GdiFlush, GetTextExtentPoint32W, IntersectClipRect, RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, TextOutW,
     DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, HFONT, TRANSPARENT,
 };
+#[cfg(target_os = "macos")]
+use crate::mac::w32::*;
 
 use crate::app::*;
 use crate::gfx::*;
@@ -15,18 +19,55 @@ use crate::gfx::*;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SAction {
     Close,
-    ClaudeGet,
-    ClaudeSignIn,
-    ClaudeToggle,
+    /// Which AI answers "=" and "/".
+    SetProvider(crate::settings::Provider),
+    /// Get / sign in to / turn on-off the chosen AI's CLI (Claude Code or Codex).
+    CliGet,
+    CliSignIn,
+    CliToggle,
     PasteKey,
     RemoveKey,
-    ToggleKeep,
+    ToggleAutosave,
+    OpenBoardsFolder,
     ToggleGrid,
     ToggleAutoUpdate,
     CheckUpdate,
     InstallUpdate,
     OpenRelease,
     OpenGithub,
+}
+
+/// A board shown in the Library.
+pub struct LibItem {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub opened: u64,
+    pub exists: bool,
+    /// Preview loaded (or found missing).
+    pub loaded: bool,
+    pub thumb: Option<crate::platform::Image>,
+}
+
+/// Clickable things in the Library.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LibAct {
+    Close,
+    NewBoard,
+    OpenFile,
+    Open(usize),
+    Rename(usize),
+    Folder(usize),
+    Remove(usize),
+}
+
+pub struct LibLayout {
+    pub us: f32,
+    pub header_h: f32,
+    /// (item index, card, preview area, name row)
+    pub cards: Vec<(usize, FRect, FRect, FRect)>,
+    /// (action, rect, label, primary). Header buttons first, then the hovered card's buttons.
+    pub buttons: Vec<(LibAct, FRect, &'static str, bool)>,
+    pub max_scroll: f32,
 }
 
 pub enum SItem {
@@ -74,6 +115,28 @@ pub struct Layout {
     pub label: FRect,
 }
 
+/// Text as shown: on the Mac, shortcuts use the Command / Option symbols instead of Ctrl / Alt
+/// (the keys work that way there too).
+#[cfg(target_os = "macos")]
+fn shown(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("Ctrl") && !s.contains("Alt") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.replace("Ctrl+Shift+", "\u{21e7}\u{2318}")
+            .replace("Ctrl+drag", "\u{2318}-drag")
+            .replace("Ctrl+wheel", "\u{2318}+scroll")
+            .replace("Ctrl+", "\u{2318}")
+            .replace("Alt + mouse wheel", "\u{2325} + scroll")
+            .replace("Alt+", "\u{2325}"),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn shown(s: &str) -> &str {
+    s
+}
+
 fn hsh<T: Hash>(t: T) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     t.hash(&mut h);
@@ -84,14 +147,13 @@ fn colorref(c: u32) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
-const EVAL_TEXT: &str = "Asking Claude\u{2026}";
 
-const ASK_LABEL: &str = "Ask Claude about this selection";
 const ASK_HINT: &str = "Enter to ask  \u{b7}  Shift+Enter for a new line  \u{b7}  Esc to cancel";
 
-const HELP: [(&str, &str); 21] = [
-    ("=", "With an area selected: Claude reads the handwriting and writes the answer"),
-    ("/", "With an area selected: ask Claude a question (it draws only if you ask it to)"),
+const HELP: [(&str, &str); 22] = [
+    ("=", "With an area selected: the AI reads the handwriting and writes the answer"),
+    ("/", "With an area selected: ask the AI a question (it draws only if you ask it to)"),
+    ("Ctrl+L", "Library: all your boards   \u{b7}   Ctrl+N = new board"),
     ("Ctrl+Shift+C", "Copy the selection with a transparent background"),
     ("Ctrl+,", "Settings: sign in to AI, preferences, updates"),
     ("B", "Brush"),
@@ -108,14 +170,26 @@ const HELP: [(&str, &str); 21] = [
     ("Delete", "Delete the selection   \u{b7}   Enter or Esc drops it in place"),
     ("Arrows", "Nudge the selection (Shift = 10 px)"),
     ("Ctrl+Z / Y", "Undo / redo"),
-    ("Ctrl+S", "Save as PNG with transparency   \u{b7}   Ctrl+Shift+S = save as"),
-    ("Ctrl+O / N", "Open or insert an image   \u{b7}   new canvas"),
+    ("Ctrl+S", "Save the board (.bpaint)   \u{b7}   Ctrl+Shift+S = save as   \u{b7}   Ctrl+E = export PNG"),
+    ("Ctrl+O", "Open a board, or insert an image"),
     ("G", "Toggle the grid"),
 ];
 
 const HINT: &str = "Draw anywhere   \u{b7}   Ctrl+V pastes an image   \u{b7}   F1 shows all shortcuts";
 
 impl App {
+    /// Name of the AI that answers "=" and "/".
+    pub fn ai_label(&self) -> &'static str {
+        match self.provider {
+            crate::settings::Provider::Claude => "Claude",
+            crate::settings::Provider::OpenAI => "ChatGPT",
+        }
+    }
+
+    fn eval_text(&self) -> String {
+        format!("Asking {}\u{2026}", self.ai_label())
+    }
+
     pub fn layout(&self) -> Layout {
         const PAD: f32 = 6.0;
         const BTN: f32 = 32.0;
@@ -126,6 +200,9 @@ impl App {
         let mut items: Vec<(UiItem, f32, f32)> = Vec::with_capacity(32);
         let mut seps = Vec::new();
         let mut x = PAD;
+        items.push((UiItem::Library, x, BTN));
+        x += BTN + SEP;
+        seps.push(x - SEP / 2.0);
         for t in TOOLS {
             items.push((UiItem::Tool(t), x, BTN));
             x += BTN + GAP;
@@ -209,8 +286,8 @@ impl App {
 
     /// Height of `s` word-wrapped to `width` px.
     pub fn text_wrap_height(&self, s: &str, width: i32, font: HFONT) -> i32 {
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: width.max(10), bottom: 0 };
+        let w: Vec<u16> = shown(s).encode_utf16().collect();
+        let mut r = RECT { left: 0, top: 0, right: width.max(10), bottom: 0 };
         unsafe {
             SelectObject(self.memdc, font);
             DrawTextW(self.memdc, w.as_ptr(), w.len() as i32, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
@@ -220,7 +297,7 @@ impl App {
 
     /// Draw `s` word-wrapped inside `area`, scrolled up by `scroll` px.
     pub fn text_wrapped(&self, clip: IRect, area: FRect, scroll: f32, s: &str, color: u32, font: HFONT) {
-        let w: Vec<u16> = s.encode_utf16().collect();
+        let w: Vec<u16> = shown(s).encode_utf16().collect();
         let c = area.to_irect().intersect(&clip);
         if c.is_empty() {
             return;
@@ -233,7 +310,7 @@ impl App {
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, colorref(color));
             let top = (area.y - scroll) as i32;
-            let mut r = windows_sys::Win32::Foundation::RECT {
+            let mut r = RECT {
                 left: area.x as i32,
                 top,
                 right: (area.x + area.w) as i32,
@@ -292,7 +369,8 @@ impl App {
         p.shadow(card, 10.0 * us, 14.0 * us, 0.45);
         p.rrect(card, 10.0 * us, PANEL, 1.0);
         p.rrect_stroke(card.inflate(-0.5), 10.0 * us, 1.0, BORDER, 0.9);
-        self.text(clip, (card.x + 14.0 * us) as i32, (card.y + 14.0 * us) as i32, ASK_LABEL, TEXT, self.fonts.bold);
+        let label = format!("Ask {} about this selection", self.ai_label());
+        self.text(clip, (card.x + 14.0 * us) as i32, (card.y + 14.0 * us) as i32, &label, TEXT, self.fonts.bold);
         let input = edit.inflate(5.0 * us);
         p.rrect(input, 7.0 * us, crate::app::INPUT_BG, 1.0);
         p.rrect_stroke(input.inflate(-0.5), 7.0 * us, 1.5 * us, ACCENT, 0.9);
@@ -311,7 +389,7 @@ impl App {
         p.rrect(r, 10.0 * us, PANEL, 1.0);
         p.rrect_stroke(r.inflate(-0.5), 10.0 * us, 1.0, BORDER, 0.9);
         let pad = 16.0 * us;
-        self.text(clip, (r.x + pad) as i32, (r.y + 13.0 * us) as i32, "Claude", 0x8FB0FF, self.fonts.bold);
+        self.text(clip, (r.x + pad) as i32, (r.y + 13.0 * us) as i32, self.ai_label(), 0x8FB0FF, self.fonts.bold);
         self.text(clip, (r.x + pad) as i32, (r.y + 36.0 * us) as i32, &l.question, TEXT_DIM, self.fonts.normal);
         for (b, t) in [(l.copy, "Copy"), (l.close, "\u{2715}")] {
             p.rrect(b, 6.0 * us, 0x34373E, 1.0);
@@ -334,7 +412,8 @@ impl App {
 
     pub fn over_ui(&self, x: i32, y: i32) -> bool {
         let lay = self.layout();
-        lay.panel.contains(x, y)
+        self.lib_open
+            || lay.panel.contains(x, y)
             || self.zoom_rect().contains(x, y)
             || self.ask_layout().is_some_and(|(c, _)| c.contains(x, y))
             || self.card_layout().is_some_and(|l| l.panel.contains(x, y))
@@ -405,8 +484,18 @@ impl App {
         y += 52.0 * us;
 
         // ---- AI
-        items.push(SItem::Text { x: x0, y, text: "AI  \u{b7}  select handwriting, press = and Claude writes the answer".into(), font: 1, color: 0x8FB0FF });
-        y += 32.0 * us;
+        use crate::settings::Provider;
+        let claude = self.provider == Provider::Claude;
+        items.push(SItem::Text { x: x0, y, text: "AI  \u{b7}  = evaluates a selection, / asks a question about it".into(), font: 1, color: 0x8FB0FF });
+        y += 34.0 * us;
+        {
+            // Which AI answers: a two-button switch.
+            let cy = y + 13.0 * us;
+            let right = button(&mut items, &mut hits, x1, cy, SAction::SetProvider(Provider::OpenAI), "ChatGPT", !claude);
+            button(&mut items, &mut hits, right + 4.0 * us, cy, SAction::SetProvider(Provider::Claude), "Claude", claude);
+            items.push(SItem::Text { x: x0, y: y + 4.0 * us, text: "Answer with".into(), font: 1, color: TEXT });
+            y += 46.0 * us;
+        }
         let row = |items: &mut Vec<SItem>, hits: &mut Vec<(SAction, FRect)>, y: f32, label: &str, status: &str, buttons: &[(SAction, &str, bool)]| {
             let cy = y + 20.0 * us;
             let mut right = x1;
@@ -417,37 +506,55 @@ impl App {
             let st = self.fit_text(status, right - x0 - 8.0 * us, self.fonts.normal);
             items.push(SItem::Text { x: x0, y: y + 21.0 * us, text: st, font: 0, color: TEXT_DIM });
         };
-        let plan = |c: &crate::ai::ClaudeStatus| {
+        let plan = |c: &crate::ai::CliStatus| {
             let p = if c.plan.is_empty() { c.method.clone() } else { c.plan.clone() };
             let mut ch = p.chars();
             ch.next().map(|f| f.to_uppercase().collect::<String>() + ch.as_str()).unwrap_or_default()
         };
-        let (cstatus, cbtn): (String, Vec<(SAction, &str, bool)>) = match &self.claude {
-            _ if self.claude_checking => ("Checking\u{2026}".into(), vec![]),
+        let (cli, checking, enabled) = if claude {
+            (&self.claude, self.claude_checking, self.use_claude_code)
+        } else {
+            (&self.codex, self.codex_checking, self.use_codex)
+        };
+        let (tool, plan_name, sign_in) = if claude {
+            ("Claude Code", "Claude Pro/Max", "Sign in with Claude")
+        } else {
+            ("the Codex CLI", "ChatGPT", "Sign in with ChatGPT")
+        };
+        let (cstatus, cbtn): (String, Vec<(SAction, &str, bool)>) = match cli {
+            _ if checking => ("Checking\u{2026}".into(), vec![]),
             None => ("Checking\u{2026}".into(), vec![]),
-            Some(c) if !c.installed => {
-                ("Uses your Claude Pro/Max plan through Claude Code (not installed).".into(), vec![(SAction::ClaudeGet, "Get Claude Code", false)])
+            Some(c) if !c.installed => (
+                format!("Uses your {plan_name} plan through {tool} (not installed)."),
+                vec![(SAction::CliGet, if claude { "Get Claude Code" } else { "Get Codex" }, false)],
+            ),
+            Some(c) if !c.logged_in => {
+                let who = if claude { "Claude Code" } else { "The Codex CLI" };
+                (format!("{who} is installed but not signed in."), vec![(SAction::CliSignIn, sign_in, true)])
             }
-            Some(c) if !c.logged_in => ("Claude Code is installed but not signed in.".into(), vec![(SAction::ClaudeSignIn, "Sign in with Claude", true)]),
-            Some(c) if !self.use_claude_code => (format!("Signed in ({} plan) \u{b7} turned off in BetterPaint", plan(c)), vec![(SAction::ClaudeToggle, "Turn on", false)]),
+            Some(c) if !enabled => (format!("Signed in ({}) \u{b7} turned off in BetterPaint", plan(c)), vec![(SAction::CliToggle, "Turn on", false)]),
             Some(c) => {
                 let who = if c.email.is_empty() { String::new() } else { format!(" \u{b7} {}", c.email) };
-                (format!("Signed in \u{b7} {} plan{who}", plan(c)), vec![(SAction::ClaudeToggle, "Turn off", false)])
+                let p = plan(c);
+                let p = if p.is_empty() { String::new() } else { format!(" \u{b7} {p}") };
+                (format!("Signed in{p}{who}"), vec![(SAction::CliToggle, "Turn off", false)])
             }
         };
-        row(&mut items, &mut hits, y, "Claude subscription", &cstatus, &cbtn);
+        row(&mut items, &mut hits, y, if claude { "Claude subscription" } else { "ChatGPT subscription" }, &cstatus, &cbtn);
         y += 60.0 * us;
+        let key = if claude { &self.api_key } else { &self.openai_key };
         let (kstatus, kbtn): (String, Vec<(SAction, &str, bool)>) = if self.key_busy {
             ("Checking the key\u{2026}".into(), vec![])
-        } else if let Some(k) = &self.api_key {
-            (format!("{} \u{b7} used for evaluations", crate::ai::mask_key(k)), vec![(SAction::PasteKey, "Replace", false), (SAction::RemoveKey, "Remove", false)])
+        } else if let Some(k) = key {
+            (format!("{} \u{b7} used for answers", crate::ai::mask_key(k)), vec![(SAction::PasteKey, "Replace", false), (SAction::RemoveKey, "Remove", false)])
         } else {
-            ("Optional: copy a key from console.anthropic.com, then paste it here.".into(), vec![(SAction::PasteKey, "Paste API key", false)])
+            let site = if claude { "console.anthropic.com" } else { "platform.openai.com" };
+            (format!("Optional: copy a key from {site}, then paste it here."), vec![(SAction::PasteKey, "Paste API key", false)])
         };
-        row(&mut items, &mut hits, y, "Anthropic API key", &kstatus, &kbtn);
+        row(&mut items, &mut hits, y, if claude { "Anthropic API key" } else { "OpenAI API key" }, &kstatus, &kbtn);
         y += 58.0 * us;
         let note = self.fit_text(
-            "Uses the API key if one is saved, otherwise your Claude subscription. Keys are stored encrypted.",
+            "Uses the API key if one is saved, otherwise your subscription. Keys are stored encrypted.",
             x1 - x0,
             self.fonts.normal,
         );
@@ -459,8 +566,12 @@ impl App {
         // ---- General
         items.push(SItem::Text { x: x0, y, text: "General".into(), font: 1, color: 0x8FB0FF });
         y += 32.0 * us;
+        let folder = crate::platform::boards_dir();
+        let folder_s = folder.to_string_lossy().into_owned();
+        row(&mut items, &mut hits, y - 4.0 * us, "Boards folder", &format!("New boards are saved in {folder_s}"), &[(SAction::OpenBoardsFolder, "Open folder", false)]);
+        y += 54.0 * us;
         for (act, label, on) in [
-            (SAction::ToggleKeep, "Keep my canvas when I close BetterPaint (instead of asking to save)", self.keep_canvas),
+            (SAction::ToggleAutosave, "Save boards automatically (no save prompts)", self.autosave),
             (SAction::ToggleGrid, "Show the grid", self.grid),
             (SAction::ToggleAutoUpdate, "Check for updates automatically", self.auto_update),
         ] {
@@ -575,7 +686,8 @@ impl App {
     }
 
     fn settings_hash(&self) -> u64 {
-        let c = self.claude.as_ref().map(|c| (c.installed, c.logged_in, c.plan.clone(), c.email.clone()));
+        let cli = |s: &Option<crate::ai::CliStatus>| s.as_ref().map(|c| (c.installed, c.logged_in, c.plan.clone(), c.email.clone(), c.method.clone()));
+        let c = (cli(&self.claude), cli(&self.codex), self.codex_checking, self.use_codex, self.provider);
         let u = match &self.update {
             UpdateState::Idle => "idle".to_string(),
             UpdateState::Checking => "checking".to_string(),
@@ -586,10 +698,243 @@ impl App {
         };
         hsh((
             (self.settings_hover, c, self.claude_checking, self.use_claude_code),
-            (self.api_key.as_deref().map(crate::ai::mask_key), self.key_busy),
-            (self.keep_canvas, self.grid, self.auto_update, u),
+            (self.api_key.as_deref().map(crate::ai::mask_key), self.openai_key.as_deref().map(crate::ai::mask_key), self.key_busy),
+            (self.autosave, self.grid, self.auto_update, u),
             (self.w, self.h, self.fonts.us.to_bits()),
         ))
+    }
+
+    // ------------------------------------------------------------------ library
+
+    /// Layout of the Library screen. The card under the mouse also gets its action buttons.
+    pub fn lib_layout(&self) -> LibLayout {
+        let us = self.fonts.us.max(0.5);
+        let header_h = (76.0 * us).round();
+        let pad = (32.0 * us).round();
+        let gap = (20.0 * us).round();
+        let mut buttons: Vec<(LibAct, FRect, &'static str, bool)> = Vec::new();
+        let bh = (32.0 * us).round();
+        let by = ((header_h - bh) / 2.0).round();
+        let close = FRect::new((self.w as f32 - pad - bh).round(), by, bh, bh);
+        buttons.push((LibAct::Close, close, "\u{2715}", false));
+        let mut right = close.x - 12.0 * us;
+        for (act, text, primary) in [(LibAct::NewBoard, "New board", true), (LibAct::OpenFile, "Open file\u{2026}", false)] {
+            let tw = self.text_size(text, self.fonts.normal).0 as f32;
+            let bw = (tw + 30.0 * us).round();
+            let r = FRect::new((right - bw).round(), by, bw, bh);
+            buttons.push((act, r, text, primary));
+            right = r.x - 8.0 * us;
+        }
+
+        let avail = (self.w as f32 - 2.0 * pad).max(100.0);
+        let min_w = 230.0 * us;
+        let cols = (((avail + gap) / (min_w + gap)).floor() as usize).max(1);
+        let cw = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).min(340.0 * us).floor();
+        let ph = (cw * 0.625).round(); // previews are 480 x 300
+        let name_h = (56.0 * us).round();
+        let ch = ph + name_h;
+        let total_w = cw * cols as f32 + gap * (cols as f32 - 1.0);
+        let x0 = ((self.w as f32 - total_w) / 2.0).round();
+        let top = header_h + (14.0 * us).round();
+        let rows = self.lib_items.len().div_ceil(cols);
+        let content_h = if rows == 0 { 0.0 } else { rows as f32 * (ch + gap) - gap + 28.0 * us };
+        let max_scroll = (content_h - (self.h as f32 - top)).max(0.0);
+        let scroll = self.lib_scroll.clamp(0.0, max_scroll);
+        let mut cards = Vec::with_capacity(self.lib_items.len());
+        for i in 0..self.lib_items.len() {
+            let (c, r) = (i % cols, i / cols);
+            let x = x0 + c as f32 * (cw + gap);
+            let y = (top + r as f32 * (ch + gap) - scroll).round();
+            let card = FRect::new(x.round(), y, cw, ch);
+            cards.push((i, card, FRect::new(card.x, card.y, cw, ph), FRect::new(card.x, card.y + ph, cw, name_h)));
+        }
+
+        // Action buttons on the card under the mouse.
+        let (mx, my) = self.mouse;
+        if my as f32 >= header_h && self.rename.is_none() {
+            if let Some(&(i, _, prev, _)) = cards.iter().find(|(_, c, _, _)| c.contains(mx, my)) {
+                let acts: &[(LibAct, &'static str)] = if self.lib_items[i].exists {
+                    &[(LibAct::Rename(i), "Rename"), (LibAct::Folder(i), "Folder"), (LibAct::Remove(i), "Delete")]
+                } else {
+                    &[(LibAct::Remove(i), "Remove")]
+                };
+                let sh = (26.0 * us).round();
+                let mut right = prev.x + prev.w - 10.0 * us;
+                for &(act, text) in acts.iter().rev() {
+                    let tw = self.text_size(text, self.fonts.normal).0 as f32;
+                    let bw = (tw + 18.0 * us).round();
+                    let r = FRect::new((right - bw).round(), (prev.y + 10.0 * us).round(), bw, sh);
+                    buttons.push((act, r, text, false));
+                    right = r.x - 6.0 * us;
+                }
+            }
+        }
+        LibLayout { us, header_h, cards, buttons, max_scroll }
+    }
+
+    pub fn lib_hit(&self, x: i32, y: i32) -> Option<LibAct> {
+        let l = self.lib_layout();
+        // Card buttons come last and sit on top of their card.
+        if let Some((a, ..)) = l.buttons.iter().rev().find(|b| b.1.contains(x, y)) {
+            return Some(*a);
+        }
+        if (y as f32) < l.header_h {
+            return None;
+        }
+        l.cards.iter().find(|c| c.1.contains(x, y)).map(|c| LibAct::Open(c.0))
+    }
+
+    /// Where the rename box goes: over the name of the board being renamed.
+    pub fn rename_rect(&self) -> Option<IRect> {
+        let r = self.rename.as_ref()?;
+        let i = self.lib_items.iter().position(|it| it.path == r.path)?;
+        let l = self.lib_layout();
+        let (_, _, _, name) = *l.cards.iter().find(|c| c.0 == i)?;
+        let us = l.us;
+        let (_, th) = self.text_size("Ag", self.fonts.bold);
+        let e = FRect::new(name.x + 8.0 * us, name.y + 6.0 * us, name.w - 16.0 * us, th as f32 + 8.0 * us).to_irect();
+        // Hidden under the header when scrolled away.
+        if (e.y0 as f32) < l.header_h {
+            return Some(IRect::new(-1000, -1000, -900, -980));
+        }
+        Some(e)
+    }
+
+    fn lib_hash(&self) -> u64 {
+        let l = self.lib_layout();
+        let btns: Vec<(LibAct, IRect)> = l.buttons.iter().map(|b| (b.0, b.1.to_irect())).collect();
+        let items: Vec<(&str, u64, bool, bool, bool)> =
+            self.lib_items.iter().map(|i| (i.name.as_str(), i.opened, i.exists, i.loaded, i.thumb.is_some())).collect();
+        hsh((
+            ("lib", self.lib_hover, self.lib_scroll.min(l.max_scroll).to_bits(), btns, items),
+            (self.file_path.as_deref(), self.rename.as_ref().map(|r| r.path.clone())),
+            (self.w, self.h, self.fonts.us.to_bits()),
+        ))
+    }
+
+    fn draw_library(&self, p: &mut Painter, clip: IRect) {
+        let l = self.lib_layout();
+        let us = l.us;
+        p.fill_rect(IRect::new(0, 0, self.w, self.h), BG, 255);
+        let hovered = |i: usize| {
+            matches!(self.lib_hover, Some(LibAct::Open(j) | LibAct::Rename(j) | LibAct::Folder(j) | LibAct::Remove(j)) if j == i)
+        };
+
+        // Cards, clipped below the header.
+        let area = IRect::new(0, l.header_h as i32, self.w, self.h).intersect(&clip);
+        if !area.is_empty() {
+            let mut cp = unsafe { Painter::new(self.dib_px, self.w, self.h, area) };
+            let rad = 10.0 * us;
+            for &(i, card, prev, name) in &l.cards {
+                if card.inflate(20.0 * us).to_irect().intersect(&area).is_empty() {
+                    continue;
+                }
+                let it = &self.lib_items[i];
+                let hover = hovered(i);
+                let current = self.is_current_board(&it.path);
+                cp.shadow(card, rad, 14.0 * us, if hover { 0.55 } else { 0.35 });
+                cp.rrect(card, rad, if hover { 0x30333A } else { PANEL }, 1.0);
+                let pv = FRect::new(prev.x + 6.0 * us, prev.y + 6.0 * us, prev.w - 12.0 * us, prev.h - 6.0 * us);
+                match &it.thumb {
+                    Some(img) => cp.image(&img.px, img.w, img.h, pv, 6.0 * us),
+                    None => {
+                        cp.rrect(pv, 6.0 * us, BG, 1.0);
+                        let (msg, color) = if !it.exists {
+                            ("File not found", 0xFF9A9A)
+                        } else if it.loaded {
+                            ("Empty board", 0x5A5F68)
+                        } else {
+                            ("", 0)
+                        };
+                        if !msg.is_empty() {
+                            let (tw, th) = self.text_size(msg, self.fonts.normal);
+                            self.text(area, (pv.cx() - tw as f32 / 2.0) as i32, (pv.cy() - th as f32 / 2.0) as i32, msg, color, self.fonts.normal);
+                        }
+                    }
+                }
+                if current {
+                    cp.rrect_stroke(card.inflate(-0.5), rad, 2.0, ACCENT, 1.0);
+                } else if hover {
+                    cp.rrect_stroke(card.inflate(-0.5), rad, 1.0, 0x50545C, 1.0);
+                }
+                let renaming = self.rename.as_ref().is_some_and(|r| r.path == it.path);
+                let tx = name.x + 14.0 * us;
+                let maxw = name.w - 28.0 * us;
+                if !renaming {
+                    let n = self.fit_text(&it.name, maxw, self.fonts.bold);
+                    self.text(area, tx as i32, (name.y + 10.0 * us) as i32, &n, TEXT, self.fonts.bold);
+                }
+                let sub = if current {
+                    "Open now".to_string()
+                } else if !it.exists {
+                    "Moved or deleted".to_string()
+                } else {
+                    format!("Opened {}", crate::library::ago(it.opened))
+                };
+                let sub = self.fit_text(&sub, maxw, self.fonts.normal);
+                self.text(area, tx as i32, (name.y + 31.0 * us) as i32, &sub, if current { 0x8FB0FF } else { TEXT_DIM }, self.fonts.normal);
+            }
+            // The hovered card's buttons.
+            for &(act, r, text, _) in l.buttons.iter().skip(3) {
+                let hover = self.lib_hover == Some(act);
+                cp.rrect(r, 6.0 * us, if hover { 0x3D6BFF } else { 0x15161A }, if hover { 1.0 } else { 0.82 });
+                let (tw, th) = self.text_size(text, self.fonts.normal);
+                self.text(area, (r.cx() - tw as f32 / 2.0) as i32, (r.cy() - th as f32 / 2.0) as i32, text, 0xFFFFFF, self.fonts.normal);
+            }
+            if self.lib_items.is_empty() {
+                let cy = (self.h as f32 + l.header_h) / 2.0;
+                let t1 = "No boards yet";
+                let t2 = "Everything you draw is saved as a board and shows up here.";
+                let t3 = "Boards are .bpaint files - keep them in any folder, the Library remembers where they are.";
+                let (w1, h1) = self.text_size(t1, self.fonts.big);
+                self.text(area, (self.w - w1) / 2, (cy - 40.0 * us) as i32 - h1 / 2, t1, TEXT, self.fonts.big);
+                for (k, t) in [t2, t3].iter().enumerate() {
+                    let (w2, _) = self.text_size(t, self.fonts.normal);
+                    self.text(area, (self.w - w2) / 2, (cy - 6.0 * us + k as f32 * 22.0 * us) as i32, t, TEXT_DIM, self.fonts.normal);
+                }
+            }
+            if l.max_scroll > 0.0 {
+                let track_h = self.h as f32 - l.header_h - 16.0 * us;
+                let view = self.h as f32 - l.header_h;
+                let th = (track_h * view / (view + l.max_scroll)).max(30.0 * us);
+                let t = self.lib_scroll.clamp(0.0, l.max_scroll) / l.max_scroll;
+                let r = FRect::new(self.w as f32 - 10.0 * us, l.header_h + 8.0 * us + t * (track_h - th), 4.0 * us, th);
+                cp.rrect(r, 2.0 * us, 0x5A5F68, 0.8);
+            }
+        }
+
+        // Header.
+        let hr = IRect::new(0, 0, self.w, l.header_h as i32);
+        if !hr.intersect(&clip).is_empty() {
+            p.fill_rect(hr, 0x202125, 255);
+            p.fill_rect(IRect::new(0, hr.y1 - 1, self.w, hr.y1), BORDER, 255);
+            let pad = 32.0 * us;
+            let (tw, th) = self.text_size("Library", self.fonts.big);
+            self.text(clip, pad as i32, ((l.header_h - th as f32) / 2.0) as i32, "Library", TEXT, self.fonts.big);
+            let n = self.lib_items.len();
+            let count = match n {
+                0 => String::new(),
+                1 => "1 board".into(),
+                _ => format!("{n} boards"),
+            };
+            let (_, ch) = self.text_size(&count, self.fonts.normal);
+            self.text(clip, (pad + tw as f32 + 14.0 * us) as i32, ((l.header_h - ch as f32) / 2.0 + 1.0) as i32, &count, TEXT_DIM, self.fonts.normal);
+            for &(act, r, text, primary) in l.buttons.iter().take(3) {
+                let hover = self.lib_hover == Some(act);
+                let bg = match (primary, hover) {
+                    (true, false) => ACCENT,
+                    (true, true) => 0x5A82FF,
+                    (false, false) => 0x34373E,
+                    (false, true) => 0x41454D,
+                };
+                if act != LibAct::Close || hover {
+                    p.rrect(r, 7.0 * us, bg, 1.0);
+                }
+                let (tw, th) = self.text_size(text, self.fonts.normal);
+                let color = if primary { 0xFFFFFF } else { TEXT };
+                self.text(clip, (r.cx() - tw as f32 / 2.0) as i32, (r.cy() - th as f32 / 2.0) as i32, text, color, self.fonts.normal);
+            }
+        }
     }
 
     pub fn popup_rects(&self) -> (FRect, FRect, FRect) {
@@ -607,7 +952,7 @@ impl App {
     }
 
     pub fn text_size(&self, s: &str, font: HFONT) -> (i32, i32) {
-        let w: Vec<u16> = s.encode_utf16().collect();
+        let w: Vec<u16> = shown(s).encode_utf16().collect();
         let mut sz = SIZE { cx: 0, cy: 0 };
         unsafe {
             SelectObject(self.memdc, font);
@@ -617,7 +962,7 @@ impl App {
     }
 
     pub fn text(&self, clip: IRect, x: i32, y: i32, s: &str, color: u32, font: HFONT) {
-        let w: Vec<u16> = s.encode_utf16().collect();
+        let w: Vec<u16> = shown(s).encode_utf16().collect();
         unsafe {
             let dc = self.memdc;
             SaveDC(dc);
@@ -670,6 +1015,7 @@ impl App {
             UiItem::Redo => "Redo  (Ctrl+Y)".into(),
             UiItem::Grid => "Grid  (G)".into(),
             UiItem::Help => "Shortcuts  (F1)".into(),
+            UiItem::Library => "Library: all your boards  (Ctrl+L)".into(),
             UiItem::Settings => "Settings, AI sign-in, updates  (Ctrl+,)".into(),
         }
     }
@@ -694,7 +1040,7 @@ impl App {
     }
 
     fn hint_rect(&self) -> Option<IRect> {
-        if self.has_content() || self.help || self.settings_open || !matches!(self.drag, Drag::None) {
+        if self.has_content() || self.help || self.settings_open || self.lib_open || !matches!(self.drag, Drag::None) {
             return None;
         }
         let (tw, th) = self.text_size(HINT, self.fonts.normal);
@@ -725,7 +1071,8 @@ impl App {
         if self.evals.is_empty() {
             return Vec::new();
         }
-        let (tw, th) = self.text_size(EVAL_TEXT, self.fonts.normal);
+        let eval_text = self.eval_text();
+        let (tw, th) = self.text_size(&eval_text, self.fonts.normal);
         let pw = (tw as f32 + 46.0 * us).round();
         let ph = (th as f32 + 14.0 * us).round();
         self.evals
@@ -844,6 +1191,11 @@ impl App {
         } else {
             v.push((11, vec![]));
         }
+        if self.lib_open {
+            v.push((self.lib_hash(), vec![IRect::new(0, 0, self.w, self.h)]));
+        } else {
+            v.push((14, vec![]));
+        }
         match self.ask_layout() {
             Some((card, _)) => v.push((hsh(("ask", card.to_irect(), us.to_bits())), vec![card.inflate(16.0 * us).to_irect()])),
             None => v.push((12, vec![])),
@@ -915,8 +1267,9 @@ impl App {
                 let alpha = 1.0 - age as f32 / 8.0;
                 p.circle(cx + a.cos() * 5.5 * us, cy + a.sin() * 5.5 * us, 1.6 * us, ANSWER, alpha.max(0.15));
             }
-            let (_, th) = self.text_size(EVAL_TEXT, self.fonts.normal);
-            self.text(clip, (r.x + 30.0 * us) as i32, (r.cy() - th as f32 / 2.0) as i32, EVAL_TEXT, TEXT, self.fonts.normal);
+            let et = self.eval_text();
+            let (_, th) = self.text_size(&et, self.fonts.normal);
+            self.text(clip, (r.x + 30.0 * us) as i32, (r.cy() - th as f32 / 2.0) as i32, &et, TEXT, self.fonts.normal);
         }
 
         self.draw_card(&mut p, clip);
@@ -943,6 +1296,10 @@ impl App {
 
         if self.popup {
             self.draw_popup(&mut p, us, clip);
+        }
+
+        if self.lib_open {
+            self.draw_library(&mut p, clip);
         }
 
         if self.help {
@@ -1134,6 +1491,12 @@ impl App {
                 for v in [12.5, 19.5] {
                     p.line(o(v, 8.0), o(v, 24.0), 1.4 * us, c, a);
                     p.line(o(8.0, v), o(24.0, v), 1.4 * us, c, a);
+                }
+            }
+            UiItem::Library => {
+                for (gx, gy) in [(8.5, 8.5), (17.5, 8.5), (8.5, 17.5), (17.5, 17.5)] {
+                    let (x, y) = o(gx, gy);
+                    p.rrect_stroke(FRect::new(x, y, 6.0 * us, 6.0 * us), 1.6 * us, 1.6 * us, c, a);
                 }
             }
             UiItem::Settings => {

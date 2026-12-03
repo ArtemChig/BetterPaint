@@ -1,0 +1,88 @@
+# Builds BetterPaint.app (Apple Silicon + Intel), checks that it starts and draws, and
+# attaches BetterPaint-macOS.dmg (for new users) and BetterPaint-macOS.zip (what the app's
+# Update button downloads) to the GitHub release.
+name: macOS app
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the build to (leave empty to only build)
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  app:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Test
+        run: cargo test --bin BetterPaint
+
+      - name: Build (universal binary)
+        run: |
+          cargo build --release --bin BetterPaint --target aarch64-apple-darwin
+          cargo build --release --bin BetterPaint --target x86_64-apple-darwin
+          cargo build --release --bin bp-embed
+          lipo -create -output BetterPaint \
+            target/aarch64-apple-darwin/release/BetterPaint \
+            target/x86_64-apple-darwin/release/BetterPaint
+
+      - name: App bundle
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          APP=dist/BetterPaint.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp BetterPaint "$APP/Contents/MacOS/BetterPaint"
+          ./target/release/bp-embed --iconset BetterPaint.iconset
+          iconutil -c icns BetterPaint.iconset -o "$APP/Contents/Resources/BetterPaint.icns"
+          sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+          # Not notarized: an ad-hoc signature, so it runs on Apple Silicon.
+          codesign --force --deep --sign - "$APP"
+
+      - name: Check that it starts and draws
+        continue-on-error: true
+        run: |
+          mkdir -p snapshots demo-home
+          run() { perl -e 'alarm 60; exec @ARGV' -- "$@"; }
+          EXE=dist/BetterPaint.app/Contents/MacOS/BetterPaint
+          HOME="$PWD/demo-home" BP_SNAPSHOT="$PWD/snapshots/board.png" run "$EXE" --startup-test snapshots/startup-ms.txt
+          echo "Started in $(cat snapshots/startup-ms.txt) ms"
+          BP_DEMO_DIR="$PWD/demo" cargo test --release --bin BetterPaint demo_library -- --ignored
+          mkdir -p "demo-home/Library/Application Support/BetterPaint"
+          cp demo/appdata/BetterPaint/library.json "demo-home/Library/Application Support/BetterPaint/"
+          HOME="$PWD/demo-home" BP_SNAPSHOT_LIBRARY=1 BP_SNAPSHOT_MOUSE=400,260 BP_SNAPSHOT="$PWD/snapshots/library.png" \
+            run "$EXE" --startup-test snapshots/library-ms.txt
+
+      - name: Package
+        run: |
+          ditto -c -k --keepParent dist/BetterPaint.app dist/BetterPaint-macOS.zip
+          mkdir dmg
+          cp -R dist/BetterPaint.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname BetterPaint -srcfolder dmg -ov -format UDZO dist/BetterPaint-macOS.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BetterPaint-macOS
+          path: |
+            dist/BetterPaint-macOS.dmg
+            dist/BetterPaint-macOS.zip
+            snapshots/
+
+      - name: Attach to the release
+        if: github.event_name == 'release' || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: gh release upload "$TAG" dist/BetterPaint-macOS.dmg dist/BetterPaint-macOS.zip --clobber

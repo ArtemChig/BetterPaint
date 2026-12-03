@@ -1,9 +1,11 @@
-﻿//! Build helper: draws the BetterPaint icon and embeds it (plus the app manifest) into the exe.
-//! Usage: bp-embed <path-to-BetterPaint.exe> [icon-output.ico]
+//! Build helper: draws the BetterPaint icon.
+//!   bp-embed <path-to-BetterPaint.exe> [icon-output.ico]   embed icon + manifest (Windows)
+//!   bp-embed --iconset <dir>                               write a macOS .iconset (for iconutil)
 
-use std::ptr::null;
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
 
+#[cfg(windows)]
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity type="win32" name="BetterPaint" version="1.0.0.0"/>
@@ -27,6 +29,7 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 </assembly>
 "#;
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -116,12 +119,49 @@ fn png(s: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// macOS icons leave a margin around the artwork (Apple's grid: 824 of 1024 px).
+fn write_iconset(dir: &str) {
+    std::fs::create_dir_all(dir).expect("create iconset dir");
+    for base in [16u32, 32, 128, 256, 512] {
+        for (scale, suffix) in [(1u32, ""), (2, "@2x")] {
+            let s = base * scale;
+            let inner = ((s as f32) * 824.0 / 1024.0).round() as u32;
+            let art = draw_icon(inner);
+            let off = (s - inner) / 2;
+            let mut rgba = vec![0u8; (s * s * 4) as usize];
+            for y in 0..inner {
+                let src = &art[(y * inner * 4) as usize..((y + 1) * inner * 4) as usize];
+                let o = (((y + off) * s + off) * 4) as usize;
+                rgba[o..o + src.len()].copy_from_slice(src);
+            }
+            let name = format!("{dir}/icon_{base}x{base}{suffix}.png");
+            std::fs::write(&name, png(s, &rgba)).expect("write icon png");
+        }
+    }
+    println!("Wrote {dir}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--iconset" {
+        write_iconset(&args[2]);
+        return;
+    }
     if args.len() < 2 {
-        eprintln!("usage: bp-embed <exe> [out.ico]");
+        eprintln!("usage: bp-embed <exe> [out.ico]  |  bp-embed --iconset <dir>");
         std::process::exit(2);
     }
+    embed(&args);
+}
+
+#[cfg(not(windows))]
+fn embed(_args: &[String]) {
+    eprintln!("Embedding resources into an .exe only works on Windows.");
+    std::process::exit(2);
+}
+
+#[cfg(windows)]
+fn embed(args: &[String]) {
     let sizes = [16u32, 20, 24, 32, 40, 48, 64, 96, 128, 256];
     let images: Vec<Vec<u8>> = sizes.iter().map(|&s| png(s, &draw_icon(s))).collect();
 
@@ -181,6 +221,5 @@ fn main() {
             std::process::exit(1);
         }
     }
-    let _ = null::<u8>();
     println!("Embedded icon ({} sizes) and manifest into {}", sizes.len(), args[1]);
 }

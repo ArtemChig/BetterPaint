@@ -1,5 +1,6 @@
 # Builds BetterPaint in release mode and embeds the icon + manifest.
-# Output: dist\BetterPaint.exe
+# Output: dist\BetterPaint.exe (the app, also what updates download) and
+#         dist\BetterPaint-Setup.exe (the same program; under this name it runs the installer).
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -15,5 +16,7 @@ Copy-Item target\release\BetterPaint.exe dist\BetterPaint.exe -Force
 & target\release\bp-embed.exe dist\BetterPaint.exe dist\BetterPaint.ico
 if ($LASTEXITCODE -ne 0) { throw 'embedding resources failed' }
 
+Copy-Item dist\BetterPaint.exe dist\BetterPaint-Setup.exe -Force
+
 $size = [math]::Round((Get-Item dist\BetterPaint.exe).Length / 1KB)
-Write-Host "Built dist\BetterPaint.exe ($size KB)"
+Write-Host "Built dist\BetterPaint.exe and dist\BetterPaint-Setup.exe ($size KB each)"
