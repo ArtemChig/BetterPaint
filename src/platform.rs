@@ -706,6 +706,45 @@ pub fn show_in_folder(path: &Path) {
 
 /// A Photoshop-style brush cursor: a 1px white circle outline of radius `r` (screen px) with a
 /// soft dark halo so it stays visible on any background. Hotspot at the center.
+/// Free Transform's rotate cursor: a curved double arrow, sized for the display.
+#[cfg(windows)]
+pub fn rotate_cursor() -> windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, GetDeviceCaps, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, LOGPIXELSX,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    unsafe {
+        let dc = GetDC(null_mut());
+        let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32).max(96);
+        ReleaseDC(null_mut(), dc);
+        let size = ((24 * dpi + 48) / 96) | 1;
+        let src = crate::transform::rotate_cursor_pixels(size);
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits = null_mut();
+        let color = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if color.is_null() || bits.is_null() {
+            return null_mut();
+        }
+        std::slice::from_raw_parts_mut(bits as *mut u32, src.len()).copy_from_slice(&src);
+        let stride = ((size + 15) / 16 * 2) as usize;
+        let mask_bits = vec![0u8; stride * size as usize];
+        let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr() as *const _);
+        let hot = (size / 2) as u32;
+        let info = ICONINFO { fIcon: 0, xHotspot: hot, yHotspot: hot, hbmMask: mask, hbmColor: color };
+        let cur = CreateIconIndirect(&info);
+        DeleteObject(color);
+        DeleteObject(mask);
+        cur
+    }
+}
+
 #[cfg(windows)]
 pub fn ring_cursor(r: f32) -> windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR {
     use windows_sys::Win32::Graphics::Gdi::{

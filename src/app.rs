@@ -152,7 +152,18 @@ pub const HW_RING_MAX: f32 = 120.0;
 enum Cur {
     Sys(*const u16),
     Ring(f32),
+    /// Free Transform's curved arrow.
+    Rotate,
     Hidden,
+}
+
+/// Free Transform (Ctrl+T) in progress on the floating selection.
+pub struct TransformState {
+    /// The pixels before the transform (re-rendered from on every change).
+    pub src: crate::transform::Source,
+    /// Where they were, for Esc.
+    pub orig: WRect,
+    pub t: crate::transform::Xform,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -200,6 +211,8 @@ pub(crate) enum Drag {
     MoveSel { anchor: (i32, i32), orig: (i32, i32) },
     ColorSV,
     ColorHue,
+    /// Dragging a Free Transform handle, the inside (move) or the outside (rotate).
+    Transform { kind: crate::transform::Handle, start: crate::transform::Xform, m0: (f64, f64) },
 }
 
 pub enum Deferred {
@@ -342,6 +355,12 @@ pub struct App {
     pub menu_hot: Option<MenuHit>,
     /// The left button went down on the menus; releasing it over a row runs it.
     menu_press: bool,
+    /// Right-click menu (Free Transform) at this screen position.
+    pub ctx_menu: Option<(f32, f32)>,
+    pub transform: Option<TransformState>,
+    rotate_cursor: Option<HCURSOR>,
+    /// Last left click (time, x, y), to spot double-clicks.
+    last_click: (Instant, i32, i32),
     /// Set by mouse handlers for work that must run outside the window procedure's borrow.
     defer: Option<Deferred>,
     /// Restore a canvas kept by an older version and open it (after updating from it).
@@ -527,6 +546,10 @@ impl App {
             menu_sub: None,
             menu_hot: None,
             menu_press: false,
+            ctx_menu: None,
+            transform: None,
+            rotate_cursor: None,
+            last_click: (Instant::now(), -1000, -1000),
             defer: None,
             pending_restore: false,
             pending_open: None,
@@ -1156,6 +1179,7 @@ impl App {
             Drag::Pan { .. } | Drag::MoveSel { .. } => return Cur::Sys(IDC_SIZEALL),
             Drag::Ui(_) | Drag::ColorSV | Drag::ColorHue | Drag::Swallow => return Cur::Sys(IDC_ARROW),
             Drag::SelRect { .. } => return Cur::Sys(IDC_CROSS),
+            Drag::Transform { kind, .. } => return self.transform_cursor(kind),
             Drag::Stroke { .. } | Drag::Shape { .. } => return self.brush_radius().map_or(Cur::Sys(IDC_CROSS), ring),
             Drag::None => {}
         }
@@ -1165,6 +1189,9 @@ impl App {
         }
         if self.space {
             return Cur::Sys(IDC_SIZEALL);
+        }
+        if self.transform.is_some() {
+            return self.transform_cursor(self.transform_hit(x, y));
         }
         if self.tool == Tool::Select {
             let (wx, wy) = (self.wxi(x), self.wyi(y));
@@ -1181,6 +1208,7 @@ impl App {
         let h = match self.cursor_kind() {
             Cur::Sys(id) => unsafe { LoadCursorW(null_mut(), id) },
             Cur::Hidden => null_mut(),
+            Cur::Rotate => *self.rotate_cursor.get_or_insert_with(platform::rotate_cursor),
             Cur::Ring(r) => {
                 let key = (r * 4.0).round() as i32;
                 match self.ring_cursor {
@@ -1234,7 +1262,7 @@ impl App {
             return;
         }
         let mh = self.menu_hit(x, y);
-        if self.menu_open.is_some() || mh.is_some() {
+        if self.menu_open.is_some() || self.ctx_menu.is_some() || mh.is_some() {
             self.drag = Drag::Swallow;
             if self.rename.is_some() {
                 self.commit_rename();
@@ -1248,7 +1276,7 @@ impl App {
                         self.menu_press = true;
                     }
                 }
-                Some(MenuHit::Item(_) | MenuHit::SubItem(_) | MenuHit::Panel) => self.menu_press = btn == 1,
+                Some(MenuHit::Item(_) | MenuHit::SubItem(_) | MenuHit::CtxItem(_) | MenuHit::Panel) => self.menu_press = btn == 1,
                 // A click anywhere else closes the menu (and does nothing else).
                 _ => self.close_menu(),
             }
@@ -1333,6 +1361,10 @@ impl App {
         if btn == 1 && self.zoom_rect().contains(x, y) {
             self.set_zoom_center(1.0);
             self.drag = Drag::Swallow;
+            return;
+        }
+        if self.transform.is_some() && btn != 3 && !(btn == 1 && self.space) {
+            self.transform_down(btn, x, y);
             return;
         }
         if btn == 3 || (btn == 1 && self.space) || (btn == 2 && self.tool == Tool::Select) {
@@ -1457,6 +1489,7 @@ impl App {
         let zoom = self.zoom;
         let mut dirty = WRect::EMPTY;
         let mut color_drag = None;
+        let mut xf_drag = None;
         match &mut self.drag {
             Drag::Pan { last } => {
                 let (dx, dy) = (x - last.0, y - last.1);
@@ -1498,6 +1531,7 @@ impl App {
             }
             Drag::ColorSV => color_drag = Some(false),
             Drag::ColorHue => color_drag = Some(true),
+            Drag::Transform { kind, start, m0 } => xf_drag = Some((*kind, *start, *m0)),
             Drag::Ui(it) => {
                 self.pressed = if hit == Some(*it) { Some(*it) } else { None };
             }
@@ -1505,6 +1539,9 @@ impl App {
         }
         if let Some(h) = color_drag {
             self.drag_color(x, y, h);
+        }
+        if let Some((kind, start, m0)) = xf_drag {
+            self.transform_drag(kind, start, m0, (wxf, wyf));
         }
         self.mark_world(dirty);
         self.invalidate();
@@ -1519,6 +1556,13 @@ impl App {
             match self.menu_hit(x, y) {
                 Some(MenuHit::Item(i)) => self.menu_run(i, false),
                 Some(MenuHit::SubItem(i)) => self.menu_run(i, true),
+                Some(MenuHit::CtxItem(i)) => {
+                    let item = self.ctx_items().get(i).filter(|it| it.actionable()).and_then(|it| it.cmd);
+                    self.close_menu();
+                    if let Some(c) = item {
+                        self.run_command(c);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1725,6 +1769,9 @@ impl App {
         if let Some(out) = self.menu_key(vk, ctrl, sys || key_down(VK_MENU)) {
             return out;
         }
+        if let Some(out) = self.transform_key(vk, ctrl, shift) {
+            return out;
+        }
         if sys && vk != VK_MENU && vk != VK_F10 {
             return Out::Def; // Alt+F4 etc.
         }
@@ -1743,6 +1790,9 @@ impl App {
                 'V' => return self.paste(),
                 'A' => self.select_all(),
                 'D' => self.deselect(),
+                'T' => {
+                    self.start_transform();
+                }
                 'S' => return Out::Defer(Deferred::Save(shift), 0),
                 'E' => return Out::Defer(Deferred::Export, 0),
                 'O' => return Out::Defer(Deferred::Open, 0),
@@ -1861,6 +1911,11 @@ impl App {
         if self.is_drawing() {
             return;
         }
+        if self.transform.is_some() {
+            // Undo during Free Transform takes the transform back.
+            self.cancel_transform();
+            return;
+        }
         self.commit_floating();
         self.sel = None;
         if let Some(mut e) = self.undo.pop_back() {
@@ -1901,6 +1956,7 @@ impl App {
     }
 
     pub fn commit_floating(&mut self) {
+        self.end_transform();
         if let Some(mut f) = self.floating.take() {
             self.canvas.stamp(&mut f.txn, &f.buf, f.rect);
             self.mark_world(f.rect);
@@ -1912,6 +1968,7 @@ impl App {
         if self.is_drawing() {
             return;
         }
+        self.end_transform();
         if let Some(f) = self.floating.take() {
             self.mark_world(f.rect);
             self.commit(f.txn);
@@ -2486,6 +2543,33 @@ impl App {
         if std::env::var_os("BP_SNAPSHOT_LIBRARY").is_some() {
             self.open_library();
         }
+        // BP_SNAPSHOT_TRANSFORM=degrees,scale: some text on the board, under Free Transform.
+        if let Some((deg, k)) = std::env::var("BP_SNAPSHOT_TRANSFORM").ok().and_then(|m| {
+            let (a, b) = m.split_once(',')?;
+            Some((a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
+        }) {
+            if let Some(img) = crate::ai::render_text("x\u{b2} + 3x = 10", 56, 0xFFFFFF) {
+                let r = WRect::new(300, 260, 300 + img.w, 260 + img.h);
+                let mut txn = Txn::default();
+                self.canvas.stamp(&mut txn, &img.px, r);
+                self.commit(txn);
+                self.sel = Some(WRect::new(r.x0 - 12, r.y0 - 12, r.x1 + 12, r.y1 + 12));
+                self.start_transform();
+                if let Some(ts) = &self.transform {
+                    let mut t = ts.t;
+                    t.angle = deg.to_radians();
+                    t.sx = k;
+                    t.sy = k;
+                    self.set_xform(t);
+                }
+            }
+        }
+        if let Some((x, y)) = std::env::var("BP_SNAPSHOT_CONTEXT").ok().and_then(|m| {
+            let (x, y) = m.split_once(',')?;
+            Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
+        }) {
+            self.ctx_menu = Some((x, y));
+        }
         if let Some(i) = std::env::var("BP_SNAPSHOT_MENU").ok().and_then(|m| m.parse::<usize>().ok()) {
             self.open_menu(i.min(crate::ui::MENUS.len() - 1), false);
             let (x, y) = self.mouse;
@@ -2513,7 +2597,8 @@ impl App {
     }
 
     pub fn close_menu(&mut self) {
-        if self.menu_open.is_some() || self.menu_hot.is_some() {
+        if self.menu_open.is_some() || self.menu_hot.is_some() || self.ctx_menu.is_some() {
+            self.ctx_menu = None;
             self.menu_open = None;
             self.menu_sub = None;
             self.menu_hot = None;
@@ -2536,7 +2621,7 @@ impl App {
         }
         // (The open submenu's parent row stays lit by itself; see ui::draw_menus.)
         self.menu_hot = match hit {
-            Some(h @ (MenuHit::Title(_) | MenuHit::Item(_) | MenuHit::SubItem(_))) => Some(h),
+            Some(h @ (MenuHit::Title(_) | MenuHit::Item(_) | MenuHit::SubItem(_) | MenuHit::CtxItem(_))) => Some(h),
             _ => None,
         };
         if (self.menu_open, self.menu_sub, self.menu_hot) != before {
@@ -2558,6 +2643,41 @@ impl App {
     fn menu_key(&mut self, vk: u16, ctrl: bool, alt: bool) -> Option<Out> {
         if self.settings_open || self.ask.is_some() {
             return None;
+        }
+        if self.ctx_menu.is_some() {
+            let items = self.ctx_items();
+            let pos = match self.menu_hot {
+                Some(MenuHit::CtxItem(i)) => Some(i),
+                _ => None,
+            };
+            match vk {
+                VK_ESCAPE => self.close_menu(),
+                VK_DOWN | VK_UP => {
+                    let dir: isize = if vk == VK_DOWN { 1 } else { -1 };
+                    let n = items.len() as isize;
+                    let mut i = pos.map_or(if dir > 0 { -1 } else { n }, |p| p as isize);
+                    for _ in 0..n {
+                        i = (i + dir).rem_euclid(n);
+                        if items[i as usize].actionable() {
+                            self.menu_hot = Some(MenuHit::CtxItem(i as usize));
+                            break;
+                        }
+                    }
+                }
+                VK_RETURN | VK_SPACE => {
+                    let cmd = pos.and_then(|p| items.get(p)).filter(|it| it.actionable()).and_then(|it| it.cmd);
+                    self.close_menu();
+                    if let Some(c) = cmd {
+                        self.run_command(c);
+                    }
+                }
+                _ => {
+                    self.close_menu();
+                    return None;
+                }
+            }
+            self.invalidate();
+            return Some(Out::Ret(0));
         }
         let letter = (vk as u8 as char).to_ascii_uppercase();
         let mnemonic = crate::ui::MENUS.iter().position(|m| m.1 == letter && vk < 0x80);
@@ -2647,7 +2767,31 @@ impl App {
     fn run_command(&mut self, cmd: MenuCmd) {
         use crate::settings::Provider;
         let center = (self.w / 2, self.h / 2);
+        let view_only = matches!(cmd, MenuCmd::ZoomIn | MenuCmd::ZoomOut | MenuCmd::ActualSize | MenuCmd::FitAll | MenuCmd::ResetView | MenuCmd::ToggleGrid | MenuCmd::Shortcuts);
+        if self.transform.is_some() && !cmd.is_transform() && !view_only {
+            if cmd == MenuCmd::Undo {
+                self.cancel_transform();
+                return;
+            }
+            self.apply_transform();
+        }
         let out = match cmd {
+            MenuCmd::FreeTransform => {
+                self.start_transform();
+                None
+            }
+            MenuCmd::FlipH | MenuCmd::FlipV | MenuCmd::Rotate180 | MenuCmd::Rotate90 | MenuCmd::Rotate90Back | MenuCmd::ResetTransform => {
+                self.transform_op(cmd);
+                None
+            }
+            MenuCmd::ApplyTransform => {
+                self.apply_transform();
+                None
+            }
+            MenuCmd::CancelTransform => {
+                self.cancel_transform();
+                None
+            }
             MenuCmd::NewBoard => Some(Deferred::New),
             MenuCmd::Open => Some(Deferred::Open),
             MenuCmd::Recent(i) => self.library.sorted().get(i).map(|e| Deferred::OpenBoard(e.path.clone())),
@@ -2751,6 +2895,239 @@ impl App {
             self.defer = Some(d);
         }
         self.invalidate();
+    }
+
+    // -------------------------------------------------------------- free transform
+
+    /// Ctrl+T: put a transform box on the selection (lifting it first). False if nothing is selected.
+    pub fn start_transform(&mut self) -> bool {
+        if self.is_drawing() {
+            return false;
+        }
+        if self.transform.is_some() {
+            return true;
+        }
+        if self.floating.is_none() {
+            match self.sel {
+                Some(r) => self.lift(r, false),
+                None => {
+                    self.show_toast("Select an area first (S, then drag), then press Ctrl+T.".into(), false);
+                    return false;
+                }
+            }
+        }
+        let Some(f) = &self.floating else { return false };
+        let r = f.rect;
+        self.transform = Some(TransformState {
+            src: crate::transform::Source::new(r.w(), r.h(), f.buf.clone()),
+            orig: r,
+            t: crate::transform::Xform::identity(r.x0, r.y0, r.w(), r.h()),
+        });
+        self.tool = Tool::Select;
+        self.popup = false;
+        self.close_ask();
+        self.apply_cursor();
+        self.invalidate();
+        true
+    }
+
+    /// Show the floating selection with transform `t`.
+    fn set_xform(&mut self, t: crate::transform::Xform) {
+        let threads = self.threads;
+        let Some(ts) = &mut self.transform else { return };
+        if ts.t == t {
+            return;
+        }
+        ts.t = t;
+        let (r, px) = crate::transform::render(&mut ts.src, &t, threads);
+        if let Some(f) = &mut self.floating {
+            let old = f.rect;
+            f.buf = px;
+            f.rect = r;
+            f.mips.clear();
+            self.mark_world(old.union(&r));
+        }
+    }
+
+    /// Enter: keep the result (still selected, so it can be moved or dropped).
+    pub fn apply_transform(&mut self) {
+        if self.transform.is_some() {
+            self.end_transform();
+            self.apply_cursor();
+            self.invalidate();
+        }
+    }
+
+    fn end_transform(&mut self) {
+        self.transform = None;
+        self.ctx_menu = None;
+        if matches!(self.drag, Drag::Transform { .. }) {
+            self.drag = Drag::Swallow;
+        }
+    }
+
+    /// Esc: put the selection back the way it was before Ctrl+T.
+    pub fn cancel_transform(&mut self) {
+        let Some(ts) = self.transform.take() else { return };
+        self.ctx_menu = None;
+        if matches!(self.drag, Drag::Transform { .. }) {
+            self.drag = Drag::Swallow;
+        }
+        if let Some(f) = &mut self.floating {
+            let old = f.rect;
+            f.buf = ts.src.px;
+            f.rect = ts.orig;
+            f.mips.clear();
+            self.mark_world(old.union(&ts.orig));
+        }
+        self.apply_cursor();
+        self.invalidate();
+    }
+
+    /// Flip / turn / reset. Without a transform box (Edit > Transform), it happens right away.
+    fn transform_op(&mut self, cmd: MenuCmd) {
+        let quick = self.transform.is_none();
+        if quick && !self.start_transform() {
+            return;
+        }
+        let Some(ts) = &self.transform else { return };
+        let mut t = ts.t;
+        match cmd {
+            MenuCmd::FlipH => t.flip_h(),
+            MenuCmd::FlipV => t.flip_v(),
+            MenuCmd::Rotate180 => t.turn(2),
+            MenuCmd::Rotate90 => t.turn(1),
+            MenuCmd::Rotate90Back => t.turn(-1),
+            MenuCmd::ResetTransform => t = crate::transform::Xform::identity(ts.orig.x0, ts.orig.y0, ts.orig.w(), ts.orig.h()),
+            _ => {}
+        }
+        self.set_xform(t);
+        if quick {
+            self.apply_transform();
+        }
+        self.invalidate();
+    }
+
+    /// What's under the mouse: a handle, the inside (move) or the outside (rotate).
+    pub fn transform_hit(&self, x: i32, y: i32) -> crate::transform::Handle {
+        use crate::transform::{Handle, HANDLES};
+        let Some(ts) = &self.transform else { return Handle::Move };
+        let (w, h) = (ts.src.w, ts.src.h);
+        let reach = 7.0 * self.fonts.us.max(0.5) as f64 + 2.0;
+        for (hx, hy) in HANDLES {
+            let (px, py) = ts.t.point(w, h, hx as f64, hy as f64);
+            let (sx, sy) = (self.ox + px * self.zoom, self.oy + py * self.zoom);
+            if (sx - x as f64).abs() <= reach && (sy - y as f64).abs() <= reach {
+                return Handle::Scale(hx, hy);
+            }
+        }
+        if ts.t.contains(w, h, (self.wxf(x), self.wyf(y))) {
+            Handle::Move
+        } else {
+            Handle::Rotate
+        }
+    }
+
+    fn transform_cursor(&self, kind: crate::transform::Handle) -> Cur {
+        use crate::transform::Handle;
+        match kind {
+            Handle::Move => Cur::Sys(IDC_SIZEALL),
+            Handle::Rotate => Cur::Rotate,
+            Handle::Scale(hx, hy) => {
+                let Some(ts) = &self.transform else { return Cur::Sys(IDC_SIZEALL) };
+                // Which way the handle points on screen.
+                let (a, b) = (ts.t.point(ts.src.w, ts.src.h, hx as f64, hy as f64), (ts.t.cx, ts.t.cy));
+                let deg = (a.1 - b.1).atan2(a.0 - b.0).to_degrees().rem_euclid(180.0);
+                Cur::Sys(match ((deg + 22.5) / 45.0) as i32 % 4 {
+                    0 => IDC_SIZEWE,
+                    1 => IDC_SIZENWSE,
+                    2 => IDC_SIZENS,
+                    _ => IDC_SIZENESW,
+                })
+            }
+        }
+    }
+
+    /// A click while transforming: start a drag, open the right-click menu, or (double-click
+    /// inside) apply.
+    fn transform_down(&mut self, btn: u8, x: i32, y: i32) {
+        use crate::transform::Handle;
+        self.drag = Drag::Swallow;
+        if btn == 2 {
+            self.ctx_menu = Some((x as f32, y as f32));
+            self.menu_hot = None;
+            self.invalidate();
+            return;
+        }
+        if btn != 1 {
+            return;
+        }
+        let kind = self.transform_hit(x, y);
+        let (t0, x0, y0) = self.last_click;
+        self.last_click = (Instant::now(), x, y);
+        if kind == Handle::Move && t0.elapsed().as_millis() < 450 && (x - x0).abs() <= 4 && (y - y0).abs() <= 4 {
+            self.apply_transform();
+            return;
+        }
+        let Some(ts) = &self.transform else { return };
+        self.drag = Drag::Transform { kind, start: ts.t, m0: (self.wxf(x), self.wyf(y)) };
+        self.apply_cursor();
+    }
+
+    fn transform_drag(&mut self, kind: crate::transform::Handle, start: crate::transform::Xform, m0: (f64, f64), m: (f64, f64)) {
+        use crate::transform::{drag_rotate, drag_scale, Handle};
+        let Some(ts) = &self.transform else { return };
+        let (w, h) = (ts.src.w, ts.src.h);
+        let shift = self.shift();
+        let t = match kind {
+            // Whole pixels, so an unscaled selection stays sharp.
+            Handle::Move => {
+                let mut t = start;
+                t.cx += (m.0 - m0.0).round();
+                t.cy += (m.1 - m0.1).round();
+                t
+            }
+            // Corners keep proportions (Shift: free); Alt scales around the center.
+            Handle::Scale(hx, hy) => drag_scale(&start, w, h, (hx, hy), m, shift, key_down(VK_MENU)),
+            Handle::Rotate => drag_rotate(&start, m0, m, shift),
+        };
+        self.set_xform(t);
+    }
+
+    /// Keys while transforming: Enter applies, Esc cancels, arrows nudge, Ctrl+Z undoes the
+    /// transform. Anything else applies it first and then does its usual thing.
+    fn transform_key(&mut self, vk: u16, ctrl: bool, shift: bool) -> Option<Out> {
+        self.transform.as_ref()?;
+        let ch = vk as u8 as char;
+        match vk {
+            VK_RETURN => self.apply_transform(),
+            VK_ESCAPE => self.cancel_transform(),
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if !ctrl => {
+                let step = if shift { 10.0 } else { 1.0 };
+                let (dx, dy) = match vk {
+                    VK_LEFT => (-step, 0.0),
+                    VK_RIGHT => (step, 0.0),
+                    VK_UP => (0.0, -step),
+                    _ => (0.0, step),
+                };
+                if let Some(ts) = &self.transform {
+                    let mut t = ts.t;
+                    t.cx += dx;
+                    t.cy += dy;
+                    self.set_xform(t);
+                }
+            }
+            VK_SPACE | VK_SHIFT | VK_CONTROL | VK_MENU => return None,
+            _ if ctrl && ch == 'Z' => self.cancel_transform(),
+            _ if ctrl && ch == 'T' => self.apply_transform(),
+            _ if ctrl && matches!(vk, VK_OEM_PLUS | VK_OEM_MINUS | VK_ADD | VK_SUBTRACT) || (ctrl && ch == '0') => return None,
+            _ => {
+                self.apply_transform();
+                return None;
+            }
+        }
+        self.invalidate();
+        Some(Out::Ret(0))
     }
 
     fn deselect(&mut self) {
@@ -3143,6 +3520,7 @@ impl App {
 
     pub fn new_doc(&mut self) {
         self.drag = Drag::None;
+        self.end_transform();
         self.canvas = Canvas::default();
         self.undo.clear();
         self.redo.clear();

@@ -145,6 +145,25 @@ pub enum MenuCmd {
     WhatsNew,
     Github,
     About,
+    FreeTransform,
+    FlipH,
+    FlipV,
+    Rotate180,
+    /// 90 degrees clockwise.
+    Rotate90,
+    /// 90 degrees counter-clockwise.
+    Rotate90Back,
+    ResetTransform,
+    ApplyTransform,
+    CancelTransform,
+}
+
+impl MenuCmd {
+    /// Commands that work on the Free Transform itself (everything else applies it first).
+    pub fn is_transform(self) -> bool {
+        use MenuCmd::*;
+        matches!(self, FreeTransform | FlipH | FlipV | Rotate180 | Rotate90 | Rotate90Back | ResetTransform | ApplyTransform | CancelTransform)
+    }
 }
 
 /// One row of a drop-down menu (an empty label is a separator).
@@ -192,6 +211,10 @@ pub struct MenuLayout {
     pub sub_items: Vec<MenuItem>,
     pub sub: Option<FRect>,
     pub sub_rows: Vec<FRect>,
+    /// The right-click menu.
+    pub ctx_items: Vec<MenuItem>,
+    pub ctx: Option<FRect>,
+    pub ctx_rows: Vec<FRect>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -201,6 +224,8 @@ pub enum MenuHit {
     Title(usize),
     Item(usize),
     SubItem(usize),
+    /// A row of the right-click menu.
+    CtxItem(usize),
     /// Inside an open menu, but not on a row that does anything.
     Panel,
 }
@@ -250,11 +275,12 @@ fn colorref(c: u32) -> u32 {
 
 const ASK_HINT: &str = "Enter to ask  \u{b7}  Shift+Enter for a new line  \u{b7}  Esc to cancel";
 
-const HELP: [(&str, &str); 23] = [
+const HELP: [(&str, &str); 24] = [
     ("=", "With an area selected: the AI reads the handwriting and writes the answer"),
     ("/", "With an area selected: ask the AI a question (it draws only if you ask it to)"),
     ("Ctrl+L", "Library: all your boards   \u{b7}   Ctrl+N = new board"),
     ("Alt+F  E  V  A  H", "Open the File, Edit, View, AI and Help menus"),
+    ("Ctrl+T", "Free Transform: drag handles to resize, outside to rotate, right-click to flip"),
     ("Ctrl+Shift+C", "Copy the selection with a transparent background"),
     ("Ctrl+,", "Settings: sign in to AI, preferences, updates"),
     ("B", "Brush"),
@@ -857,6 +883,13 @@ impl App {
                 MenuItem::sep(),
                 n("Select All", "Ctrl+A", SelectAll, self.has_content()),
                 n("Deselect", "Ctrl+D", Deselect, has_sel),
+                MenuItem::sep(),
+                n("Free Transform", "Ctrl+T", FreeTransform, has_sel && self.transform.is_none()),
+                {
+                    let mut t = n("Transform", "", FreeTransform, has_sel);
+                    t.sub = self.transform_ops();
+                    t
+                },
             ],
             2 => vec![
                 n("Zoom In", "Ctrl++", ZoomIn, true),
@@ -889,6 +922,36 @@ impl App {
                 n("About BetterPaint", "", About, true),
             ],
         }
+    }
+
+    /// Flip and turn rows (Edit > Transform and the right-click menu).
+    fn transform_ops(&self) -> Vec<MenuItem> {
+        use MenuCmd::*;
+        let n = MenuItem::new;
+        vec![
+            n("Flip Horizontal", "", FlipH, true),
+            n("Flip Vertical", "", FlipV, true),
+            MenuItem::sep(),
+            n("Rotate 180\u{b0}", "", Rotate180, true),
+            n("Rotate 90\u{b0} Clockwise", "", Rotate90, true),
+            n("Rotate 90\u{b0} Counter-clockwise", "", Rotate90Back, true),
+        ]
+    }
+
+    /// The right-click menu while transforming.
+    pub fn ctx_items(&self) -> Vec<MenuItem> {
+        use MenuCmd::*;
+        let n = MenuItem::new;
+        let changed = self.transform.as_ref().is_some_and(|t| t.t != crate::transform::Xform::identity(t.orig.x0, t.orig.y0, t.orig.w(), t.orig.h()));
+        let mut v = self.transform_ops();
+        v.extend([
+            MenuItem::sep(),
+            n("Reset", "", ResetTransform, changed),
+            MenuItem::sep(),
+            n("Apply", "Enter", ApplyTransform, true),
+            n("Cancel", "Esc", CancelTransform, true),
+        ]);
+        v
     }
 
     pub fn menu_layout(&self) -> MenuLayout {
@@ -943,7 +1006,16 @@ impl App {
             sub_items: Vec::new(),
             sub: None,
             sub_rows: Vec::new(),
+            ctx_items: Vec::new(),
+            ctx: None,
+            ctx_rows: Vec::new(),
         };
+        if let Some((cx, cy)) = self.ctx_menu {
+            l.ctx_items = self.ctx_items();
+            let (p, rows) = panel(&l.ctx_items, cx + 2.0, cy + 2.0, Some(cx));
+            l.ctx = Some(p);
+            l.ctx_rows = rows;
+        }
         if let Some(m) = self.menu_open {
             let t = l.titles[m];
             l.items = self.menu_items(m);
@@ -965,6 +1037,14 @@ impl App {
             return None;
         }
         let l = self.menu_layout();
+        if let Some(cp) = l.ctx {
+            if cp.contains(x, y) {
+                return Some(match l.ctx_rows.iter().position(|r| r.contains(x, y)) {
+                    Some(i) if l.ctx_items[i].actionable() => MenuHit::CtxItem(i),
+                    _ => MenuHit::Panel,
+                });
+            }
+        }
         if let Some(sp) = l.sub {
             if sp.contains(x, y) {
                 return Some(match l.sub_rows.iter().position(|r| r.contains(x, y)) {
@@ -994,7 +1074,10 @@ impl App {
     }
 
     fn menus_hash(&self, l: &MenuLayout) -> u64 {
-        hsh(("menus", self.menu_open, self.menu_sub, self.menu_hot, &l.items, l.drop.map(|d| d.to_irect()), l.sub.map(|d| d.to_irect())))
+        hsh((
+            ("menus", self.menu_open, self.menu_sub, self.menu_hot, &l.items, l.drop.map(|d| d.to_irect()), l.sub.map(|d| d.to_irect())),
+            (&l.ctx_items, l.ctx.map(|d| d.to_irect())),
+        ))
     }
 
     fn draw_menu_bar(&self, p: &mut Painter, clip: IRect, l: &MenuLayout) {
@@ -1070,6 +1153,10 @@ impl App {
         if let Some(sp) = l.sub {
             let hot = |i: usize| self.menu_hot == Some(MenuHit::SubItem(i));
             self.draw_menu_panel(p, clip, sp, &l.sub_items, &l.sub_rows, hot, None);
+        }
+        if let Some(cp) = l.ctx {
+            let hot = |i: usize| self.menu_hot == Some(MenuHit::CtxItem(i));
+            self.draw_menu_panel(p, clip, cp, &l.ctx_items, &l.ctx_rows, hot, None);
         }
     }
 
@@ -1481,7 +1568,32 @@ impl App {
         Some((FRect::new(x, y, w.round(), h.round()), s, t.error))
     }
 
+    /// The transform box on screen: corners, the eight handles, and the center.
+    pub fn transform_screen(&self) -> Option<([(f32, f32); 4], Vec<(f32, f32)>, (f32, f32))> {
+        let ts = self.transform.as_ref()?;
+        let s = |p: (f64, f64)| ((self.ox + p.0 * self.zoom) as f32, (self.oy + p.1 * self.zoom) as f32);
+        let c = ts.t.corners(ts.src.w, ts.src.h);
+        let handles = crate::transform::HANDLES.iter().map(|&(hx, hy)| s(ts.t.point(ts.src.w, ts.src.h, hx as f64, hy as f64))).collect();
+        Some(([s(c[0]), s(c[1]), s(c[2]), s(c[3])], handles, s((ts.t.cx, ts.t.cy))))
+    }
+
+    /// Size and angle while transforming, under the toolbar.
+    fn transform_pill(&self, lay: &Layout) -> Option<(FRect, String)> {
+        let ts = self.transform.as_ref()?;
+        let (w, h, deg) = ts.t.info(ts.src.w, ts.src.h);
+        let text = format!("{w} \u{d7} {h} px   \u{b7}   {deg}\u{b0}   \u{b7}   Enter applies, Esc cancels, right-click to flip or rotate");
+        let us = lay.us;
+        let (tw, th) = self.text_size(&text, self.fonts.normal);
+        let (pw, ph) = ((tw as f32 + 28.0 * us).round(), (th as f32 + 12.0 * us).round());
+        let x = ((self.w as f32 - pw) / 2.0).round();
+        let y = (lay.panel.y + lay.panel.h + 10.0 * us).round();
+        Some((FRect::new(x, y, pw, ph), text))
+    }
+
     fn sel_rect_screen(&self) -> Option<IRect> {
+        if self.transform.is_some() {
+            return None;
+        }
         let r = self.floating.as_ref().map(|f| f.rect).or(self.sel)?;
         let s = self.sel_screen(r);
         let c = |v: i32| v.clamp(-100_000, 100_000);
@@ -1569,10 +1681,30 @@ impl App {
         } else {
             v.push((14, vec![]));
         }
+        match self.transform_screen() {
+            Some((c, _, _)) => {
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (x, y) in c {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+                let m = 14.0 * us;
+                let r = IRect::new((x0 - m).max(-1e6) as i32, (y0 - m).max(-1e6) as i32, (x1 + m).min(1e6) as i32, (y1 + m).min(1e6) as i32);
+                let key: Vec<(i32, i32)> = c.iter().map(|p| ((p.0 * 4.0) as i32, (p.1 * 4.0) as i32)).collect();
+                v.push((hsh(("xf", key, us.to_bits())), vec![r]));
+            }
+            None => v.push((15, vec![])),
+        }
+        match self.transform_pill(&lay) {
+            Some((r, s)) => v.push((hsh(("xfpill", s, r.to_irect())), vec![r.inflate(12.0 * us).to_irect()])),
+            None => v.push((16, vec![])),
+        }
         v.push((self.menu_bar_hash(), vec![lay.bar.to_irect()]));
         let ml = self.menu_layout();
         let mut mr = Vec::new();
-        for r in [ml.drop, ml.sub].into_iter().flatten() {
+        for r in [ml.drop, ml.sub, ml.ctx].into_iter().flatten() {
             mr.push(r.inflate(18.0 * us).to_irect());
         }
         v.push((self.menus_hash(&ml), mr));
@@ -1612,6 +1744,20 @@ impl App {
                 p.blend(x0, y, pat(x0, y), 255);
                 p.blend(x1, y, pat(x1, y), 255);
             }
+        }
+
+        if let Some((c, handles, center)) = self.transform_screen() {
+            let outline = [c[0], c[1], c[2], c[3], c[0]];
+            p.polyline(&outline, 3.0, 0x000000, 0.45);
+            p.polyline(&outline, 1.0, 0xFFFFFF, 1.0);
+            let hs = (4.0 * us).round().max(3.0);
+            for (hx, hy) in handles {
+                let r = FRect::new((hx - hs).round(), (hy - hs).round(), 2.0 * hs, 2.0 * hs);
+                p.rrect(r.inflate(1.0), 1.5, 0x000000, 0.7);
+                p.rrect(r, 1.0, 0xFFFFFF, 1.0);
+            }
+            p.ring(center.0, center.1, 3.5 * us, 2.5, 0x000000, 0.5);
+            p.ring(center.0, center.1, 3.5 * us, 1.0, 0xFFFFFF, 1.0);
         }
 
         if let Some((cx, cy, rad)) = self.ring() {
@@ -1671,6 +1817,15 @@ impl App {
 
         if self.lib_open {
             self.draw_library(&mut p, clip);
+        }
+
+        if let Some((r, s)) = self.transform_pill(&lay) {
+            if !r.inflate(12.0 * us).to_irect().intersect(&clip).is_empty() {
+                p.shadow(r, r.h / 2.0, 8.0 * us, 0.35);
+                p.rrect(r, r.h / 2.0, 0x15161A, 0.95);
+                let (tw, th) = self.text_size(&s, self.fonts.normal);
+                self.text(clip, (r.cx() - tw as f32 / 2.0) as i32, (r.cy() - th as f32 / 2.0) as i32, &s, TEXT, self.fonts.normal);
+            }
         }
 
         let ml = self.menu_layout();

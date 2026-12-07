@@ -18,6 +18,7 @@ mod platform;
 mod render;
 mod session;
 mod settings;
+mod transform;
 mod ui;
 mod update;
 

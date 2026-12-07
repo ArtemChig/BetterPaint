@@ -273,6 +273,10 @@ impl Shell {
                 32513 => CursorIcon::Text,
                 32515 => CursorIcon::Crosshair,
                 32646 => CursorIcon::Move,
+                32642 => CursorIcon::NwseResize,
+                32643 => CursorIcon::NeswResize,
+                32644 => CursorIcon::EwResize,
+                32645 => CursorIcon::NsResize,
                 32649 => CursorIcon::Pointer,
                 _ => CursorIcon::Default,
             });

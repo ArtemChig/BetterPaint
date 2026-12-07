@@ -45,7 +45,7 @@ Every board is a `.bpaint` file — like Photoshop's `.psd`, it can live in any 
 Like Photoshop, everything is also in the menu bar at the top:
 
 - **File** — New Board, Open, Open Recent, Library, Save, Save As, Export as PNG, Show in Folder, Settings, Exit
-- **Edit** — Undo, Redo, Cut, Copy, Copy with Transparency, Paste, Delete, Select All, Deselect
+- **Edit** — Undo, Redo, Cut, Copy, Copy with Transparency, Paste, Delete, Select All, Deselect, Free Transform, Transform (flip, rotate 90°/180°)
 - **View** — Zoom In/Out, Actual Size, Fit Everything, Back to the Start, Grid
 - **AI** — Evaluate Selection, Ask About Selection, answer with Claude or ChatGPT, sign-in and API keys
 - **Help** — Keyboard Shortcuts, Check for Updates, What's New, GitHub, About
@@ -61,6 +61,7 @@ Open them with the mouse or with `Alt+F` / `E` / `V` / `A` / `H` (`⌥` on a Mac
 - **Ask about anything you selected** — press `/`, type a question ("is step 2 right?", "label the forces", "solve it and write the answer here"). The text answer appears in a card next to the selection; the AI draws on the canvas only when your question asks for it, as one undoable step.
 - **Copy what you see** — `Ctrl+C` pastes into chats and documents with the dark canvas background, so white handwriting stays visible (`Ctrl+Shift+C` copies with transparency).
 - **Fast** — native Rust, opens in milliseconds.
+- **Free Transform, like Photoshop** — select something (or paste an image) and press `Ctrl+T`: drag the corner handles to resize (proportionally; hold `Shift` for free, `Alt` from the center), the edge handles to stretch, inside to move, outside to rotate (`Shift` snaps to 15°). Right-click to flip or turn it by 90°/180°. `Enter` applies, `Esc` cancels. Flips and quarter turns are pixel-exact.
 - **The basics, done well** — brush, eraser (or right-drag with any tool), box select / move / duplicate, line, arrow, rectangle, ellipse, colors, undo/redo, a Photoshop-style brush cursor, and an optional grid.
 
 ## Use your Claude or ChatGPT
@@ -95,6 +96,7 @@ On a Mac, read `Ctrl` as `⌘` and `Alt` as `⌥`.
 | `Ctrl+V` / `Ctrl+C` / `Ctrl+X` | Paste image / copy / cut selection (copies look like the canvas) |
 | `Ctrl+Shift+C` | Copy the selection with a transparent background |
 | `Ctrl+A` / `Ctrl+D`, `Delete` | Select everything / deselect, delete selection |
+| `Ctrl+T` | Free Transform the selection: resize, rotate, right-click to flip (`Enter` applies, `Esc` cancels) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+L` | Library of all your boards |
 | `Ctrl+N` / `Ctrl+O` | New board / open a board or image |

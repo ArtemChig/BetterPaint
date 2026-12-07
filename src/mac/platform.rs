@@ -188,6 +188,15 @@ pub fn info_box(_hwnd: HWND, msg: &str) {
 
 // ---------------------------------------------------------------- cursor
 
+/// Free Transform's rotate cursor (24 points).
+pub fn rotate_cursor() -> HCURSOR {
+    let size = 25;
+    let px = crate::transform::rotate_cursor_pixels(size);
+    let rgba = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]).collect();
+    let hot = (size / 2) as u16;
+    w32::register_cursor(CursorImage { rgba, w: size as u16, h: size as u16, hot: (hot, hot) })
+}
+
 /// The brush outline as a cursor: a white circle with a soft dark halo, hotspot in the middle.
 /// `r` is in window pixels; macOS cursors are sized in points, so it is scaled down.
 pub fn ring_cursor(r: f32) -> HCURSOR {
